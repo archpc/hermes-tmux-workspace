@@ -24,12 +24,16 @@ and where it is. Lines that are not events are shown as written.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import shlex
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from . import labels
 
@@ -503,3 +507,182 @@ def run_tail(path: str, follow: bool = True) -> int:
                 sys.stdout.flush()
             except (OSError, ValueError):
                 pass
+
+
+# --------------------------------------------------------------------------- SessionDB export
+
+def _find_hermes_agent_root() -> Optional[Path]:
+    """Locate the hermes-agent checkout so SessionDB/exporter modules can be imported."""
+    candidates: List[Path] = []
+    env_root = os.environ.get("HERMES_AGENT_ROOT", "").strip()
+    if env_root:
+        candidates.append(Path(env_root).expanduser())
+    candidates.append(Path.home() / ".hermes" / "hermes-agent")
+    which_hermes = shutil.which("hermes")
+    if which_hermes:
+        resolved = Path(which_hermes).resolve()
+        for parent in resolved.parents:
+            candidates.append(parent)
+    for cand in candidates:
+        if (cand / "persistence_assembly.py").is_file() and (
+            cand / "hermes_cli" / "session_export_md.py"
+        ).is_file():
+            return cand
+    return None
+
+
+def _ensure_hermes_agent_importable() -> bool:
+    """Ensure ``persistence_assembly``, ``session_export``, and ``session_export_md`` are importable."""
+    try:
+        import persistence_assembly  # noqa: F401
+        import hermes_cli.session_export  # noqa: F401
+        import hermes_cli.session_export_md  # noqa: F401
+        return True
+    except ImportError:
+        pass
+    root = _find_hermes_agent_root()
+    if root is None:
+        return False
+    root_str = str(root)
+    if root_str not in sys.path:
+        sys.path.append(root_str)
+    try:
+        import persistence_assembly  # noqa: F401
+        import hermes_cli.session_export  # noqa: F401
+        import hermes_cli.session_export_md  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+@contextlib.contextmanager
+def _open_readonly_store(home: Path):
+    """Open Hermes SessionDB in read-only mode without creating, migrating, or locking writers."""
+    import persistence_assembly as pa
+
+    db_path = home / "state.db"
+    try:
+        with pa.open_persistence_reader(home) as reader:
+            reader.ready()
+            yield reader
+            return
+    except ModuleNotFoundError as exc:
+        if "ruamel" not in str(exc) and "yaml" not in str(exc):
+            raise
+
+    from persistence.sqlite import SQLiteBackend
+
+    scope = pa.profile_scope(home=home)
+    backend = SQLiteBackend({scope.hermes_home_key: db_path}, read_only=True)
+    try:
+        yield backend.open(scope)
+    finally:
+        backend.close()
+
+
+def export_session_markdown(
+    session_id: str,
+    *,
+    home: Optional[Path] = None,
+    active_note: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Read and render a complete, untruncated SessionDB transcript in-memory.
+
+    Returns ``(markdown_text, error_message)``. Never creates temp/export files
+    and never mutates ``state.db``.
+    """
+    from . import state as state_mod
+
+    sid = (session_id or "").strip()
+    if not sid:
+        return None, "missing session_id"
+
+    target_home = state_mod.hermes_home(home)
+    db_path = target_home / "state.db"
+    if not db_path.is_file():
+        return None, "SessionDB not found at %s" % db_path
+
+    if not _ensure_hermes_agent_importable():
+        return None, (
+            "Hermes SessionDB modules not found "
+            "(set HERMES_AGENT_ROOT or install ~/.hermes/hermes-agent)"
+        )
+
+    from hermes_cli.session_export import to_legacy_export_dict
+    from hermes_cli.session_export_md import render_session_markdown
+
+    try:
+        with _open_readonly_store(target_home) as store:
+            record = store.maintenance.export_session_lineage(sid, include_compacted=True)
+            if record is None:
+                record = store.maintenance.export_session(sid, include_compacted=True)
+            if record is None:
+                return None, (
+                    "session %r not found in SessionDB "
+                    "(it may have been pruned or not yet committed)" % sid
+                )
+            data = to_legacy_export_dict(record, session_id=sid)
+    except Exception as exc:
+        return None, "could not read SessionDB for %r: %s" % (sid, exc)
+
+    rendered = render_session_markdown(data, fmt="md")
+    if active_note:
+        rendered = active_note.rstrip() + "\n\n" + rendered
+    elif data.get("ended_at") in (None, ""):
+        note = (
+            "> Note: session `%s` is still active or has no ended_at timestamp; "
+            "showing committed messages so far." % sid
+        )
+        rendered = note + "\n\n" + rendered
+    return rendered, None
+
+
+def emit_transcript_output(
+    text: str,
+    *,
+    no_pager: bool = False,
+    stream=None,
+) -> int:
+    """Stream transcript text to stdout or pipe to ``${PAGER:-less -R}`` on a TTY.
+
+    Defuses raw terminal escape sequences when outputting to a TTY. Never creates
+    temporary or persistent scratch files.
+    """
+    out_stream = sys.stdout if stream is None else stream
+    try:
+        is_tty = bool(out_stream.isatty())
+    except (AttributeError, ValueError):
+        is_tty = False
+
+    payload = (
+        "\n".join(labels.defuse(line) for line in text.split("\n"))
+        if is_tty
+        else text
+    )
+    if payload and not payload.endswith("\n"):
+        payload += "\n"
+
+    if is_tty and not no_pager and stream is None:
+        pager_raw = os.environ.get("PAGER", "").strip() or "less -R"
+        try:
+            argv = shlex.split(pager_raw)
+        except ValueError:
+            argv = ["less", "-R"]
+        if argv and shutil.which(argv[0]):
+            try:
+                proc = subprocess.Popen(argv, stdin=subprocess.PIPE, text=True)
+                try:
+                    proc.communicate(input=payload)
+                except BrokenPipeError:
+                    pass
+                rc = proc.returncode
+                return 0 if rc in (0, None) else int(rc)
+            except OSError:
+                pass
+
+    try:
+        out_stream.write(payload)
+        out_stream.flush()
+    except BrokenPipeError:
+        return 0
+    return 0

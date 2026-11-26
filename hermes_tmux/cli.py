@@ -852,7 +852,11 @@ def cmd_open(args) -> int:
     """Open (or focus) the transcript tab of any worker, finished ones included.
 
     A tab opened this way is the reader's: it stays until they close it.
+    With ``--full``, prints or pages the complete authoritative SessionDB
+    transcript instead of opening a live-log tab.
     """
+    if getattr(args, "full", False):
+        return cmd_transcript(args)
     if not gate.enabled():
         print("hermes-tmux: %s" % gate.disabled_reason())
         return 0
@@ -1080,6 +1084,68 @@ def cmd_close_mark(args) -> int:
 def cmd_tail(args) -> int:
     from .transcript import run_tail
     return run_tail(args.log, follow=not args.no_follow)
+
+
+def cmd_transcript(args) -> int:
+    """Print or page the complete authoritative SessionDB transcript for a worker or session."""
+    from . import state as state_mod
+    from . import transcript as transcript_mod
+
+    raw_ref = (getattr(args, "ref", "") or "").strip()
+    if not raw_ref:
+        print("hermes-tmux: worker or session reference required", file=sys.stderr)
+        return 2
+
+    ref = raw_ref.replace("deleg_", "")
+    all_workers = state_mod.load_workers(limit=-1)
+    matches = [
+        w for w in all_workers
+        if ref in ("%s#%s" % (w.delegation_id[-8:], w.task_index))
+        or ref == w.delegation_id[-8:]
+        or raw_ref == w.key
+        or raw_ref == w.delegation_id
+        or (w.session_id and raw_ref == w.session_id)
+    ]
+    if len({w.key for w in matches}) > 1 and "#" not in ref:
+        matches = [w for w in matches if w.task_index == 0] or matches[:1]
+
+    worker = matches[0] if matches else None
+    if worker is not None:
+        session_id = (worker.session_id or "").strip()
+        if not session_id:
+            msg = "hermes-tmux: worker %s has no recorded session_id" % worker.key
+            if worker.log_path:
+                msg += " (live log: %s)" % worker.log_path
+            print(msg, file=sys.stderr)
+            return 1
+        active_note = None
+        if (worker.state or "").lower() in state_mod.NON_TERMINAL_DB_STATES:
+            active_note = (
+                "> Note: worker `%s` is still %s; showing committed messages from SessionDB so far."
+                % (worker.key, worker.state)
+            )
+    else:
+        session_id = raw_ref
+        active_note = None
+
+    md, err = transcript_mod.export_session_markdown(session_id, active_note=active_note)
+    if err or md is None:
+        if worker is not None:
+            msg = "hermes-tmux: %s (worker %s)" % (err or "session not found", worker.key)
+            if worker.log_path:
+                msg += " (live log: %s)" % worker.log_path
+            print(msg, file=sys.stderr)
+        else:
+            print(
+                "hermes-tmux: no worker or session matches %r (%s; ids are in `hermes-tmux status`)"
+                % (args.ref, err or "not found"),
+                file=sys.stderr,
+            )
+        return 1
+
+    return transcript_mod.emit_transcript_output(
+        md, no_pager=bool(getattr(args, "no_pager", False))
+    )
 
 
 # --------------------------------------------------------------------------- review
@@ -1345,7 +1411,16 @@ def build_parser() -> argparse.ArgumentParser:
     worker.set_defaults(func=cmd_worker)
     openp = sub.add_parser("open", help="open the transcript tab of any worker by id")
     openp.add_argument("ref", help="delegation id or id#task, as shown by `status`")
+    openp.add_argument("--full", action="store_true",
+                       help="print or page the complete authoritative SessionDB transcript")
+    openp.add_argument("--no-pager", action="store_true",
+                       help="write directly to stdout instead of paging (with --full)")
     openp.set_defaults(func=cmd_open)
+    transcriptp = sub.add_parser("transcript", help="print or page the complete authoritative SessionDB transcript")
+    transcriptp.add_argument("ref", help="delegation id, id#task, or session id")
+    transcriptp.add_argument("--no-pager", action="store_true",
+                             help="write directly to stdout instead of paging")
+    transcriptp.set_defaults(func=cmd_transcript)
     closep = sub.add_parser("close", help="close a worker's tab (the view, never the worker)")
     closep.add_argument("target", nargs="?", default="",
                         help="window id (@N); default: the tab this command runs in")

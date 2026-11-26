@@ -6,7 +6,7 @@ languages = ["python"]
 name = "fast-unit"
 adapter = "python_unittest"
 profile = "unit"
-command = ["/Users/sein/.local/bin/python3.14", "-W", "default", "-m", "unittest", "tests.test_render", "tests.test_labels", "tests.test_transcript", "tests.test_tab_merge", "-v"]
+command = ["/Users/sein/.local/bin/python3.14", "-W", "default", "-m", "unittest", "tests.test_render", "tests.test_labels", "tests.test_transcript", "tests.test_tab_merge", "tests.test_worker_full_transcript", "-v"]
 timeout_s = 60.0
 description = "Sub-second pure renderer, label, transcript, and tab-merge unit tests (no tmux server)"
 
