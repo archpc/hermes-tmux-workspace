@@ -392,7 +392,7 @@ def _is_db_pruned_dead(
     oldest_dt = _oldest_db_dispatch(db_rows)
     if started_dt is None or oldest_dt is None:
         return False
-    return started_dt < oldest_dt
+    return started_dt < oldest_dt.replace(microsecond=0)
 
 
 def _manifest_has_live_task(
