@@ -3,3 +3,5 @@ __pycache__/
 .git/
 tmux-client-*.log
 tmux-server-*.log
+
+.worktrees/

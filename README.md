@@ -62,15 +62,18 @@ ln -sf ~/Code/hermes-tmux-workspace/hermes-tmux ~/.local/bin/hermes-tmux
 ```
 
 `hermes-tmux` is a launcher that adds its own repository to `sys.path`, so the
-symlink is the whole installation. Optional: `scripts/tmux-attach` starts or
-reattaches tmux when a terminal opens. It never calls `hermes-tmux up`; it is
-independent of this tool and is here only because this tool is easier to reach
-from a tmux session that always exists.
+symlink is the whole installation. Optional: `scripts/tmux-attach` is an
+explicit attach/session helper that serializes session creation, prompts before
+joining an already-attached session, and bootstraps a missing `agents`
+workspace via a detached `hx:bootstrap` window (`hermes-tmux up`) unless
+`HERMES_TMUX=0`. Opening a fresh terminal stays an ordinary interactive shell
+by default; invoke `tmux-attach` explicitly (or bind it to a dedicated terminal
+profile) when you want to enter the workspace.
 
 ```sh
 cp ~/Code/hermes-tmux-workspace/scripts/tmux-attach ~/.local/bin/
-# in ~/.zshrc, interactive shells only:
-#   [[ -o interactive ]] && ~/.local/bin/tmux-attach
+# Run explicitly from an ordinary shell:
+tmux-attach
 ```
 
 Then, from the pane you run `hermes` in, inside tmux:
@@ -86,18 +89,20 @@ symlink afterwards.
 
 Source `scripts/hermes-tab.conf` from your `tmux.conf` after any existing `C`
 binding, then reload the config. With the default prefix, `Ctrl-b Shift-C`
-opens and focuses a fresh interactive `hermes` tab. `Ctrl-b c` is unchanged.
+opens and focuses a fresh interactive `hermes` tab (`hermes; exec ${SHELL:-/bin/zsh}`).
+`Ctrl-b c` is unchanged. When `hermes` exits normally or crashes, output/stderr
+remains visible and the pane drops into an interactive shell rather than
+closing the window.
 The tab starts in the invoking pane's directory and uses tmux's session
 and server environment, including `PATH` and `HERMES_HOME` when set there.
 It does not copy pane-local exports or a profile selected by a running process.
-Interactive tabs are user-owned: `/exit` closes only that tab, and `hermes-tmux down`
-leaves them alone.
+Interactive tabs are user-owned, and `hermes-tmux down` leaves them alone.
 
 ## Quick start
 
 ```sh
 # inside an existing tmux session, from the pane you run `hermes` in
-hermes-tmux up            # build or repair the workspace: agents + hx:mail + hx:testbench (idempotent)
+hermes-tmux up            # build or repair the workspace: agents overview + coordinator (idempotent)
 
 hermes-tmux status        # the overview once; works outside tmux too
 hermes-tmux status --all  # every recorded worker, not only the recent ones
@@ -105,8 +110,8 @@ hermes-tmux worker 2      # focus the 2nd worker tab
 hermes-tmux open 427f4b2c#1   # open the transcript of any worker, old ones too
 hermes-tmux close         # close the worker tab you are in (the view, never the worker)
 hermes-tmux close-mark off    # remove the clickable × and restore the click binding (on | off | status)
-hermes-tmux mail          # focus (or restore) the permanent hx:mail tab
-hermes-tmux testbench     # focus (or restore) the permanent hx:testbench tab
+hermes-tmux mail          # open or focus the on-demand hx:mail tab
+hermes-tmux testbench     # open or focus the on-demand hx:testbench tab
 hermes-tmux logs          # open/focus hx:logs   (also: tests debug rea)
 hermes-tmux debug-report  # windows, panes, ownership flags, watcher pid
 hermes-tmux down          # close only panes this tool created; a window that
@@ -195,6 +200,8 @@ Environment:
 | `HERMES_TMUX_LINGER_S=<n>` | seconds a finished worker keeps its tab (default 300) |
 | `HERMES_TMUX_CLOSE_MARK=0` | no × on worker tabs and the status-line click binding is left alone |
 | `HERMES_TMUX_ASCII=1` | ASCII glyphs (`*` `~` `+` `x`, `...`); automatic when the locale is not UTF-8 |
+| `HERMES_HOME=<dir>` | alternate Hermes state/profile directory |
+| `TMUX_AUTO_ATTACH=0` | opt out if a terminal profile invokes `tmux-attach` |
 | `NO_COLOR=1` | no colour in the overview and transcripts |
 
 Colours are the terminal's own foreground plus 256-colour accents; truecolor is
@@ -261,13 +268,16 @@ python3 -m unittest tests.test_render tests.test_labels tests.test_transcript te
 | Path | Contents |
 |---|---|
 | `hermes-tmux` | launcher; a symlink to it on `PATH` is the whole install |
-| `hermes_tmux/` | the package: `cli`, `gate`, `env`, `state`, `render`, `labels`, `transcript`, `watch`, `tmuxio`, `closemark` |
-| `tests/` | 352 tests: pure unit tests plus an integration suite on private tmux servers |
+| `hermes_tmux/` | the package: `cli`, `gate`, `env`, `state`, `render`, `labels`, `transcript`, `watch`, `tmuxio`, `closemark`, `suite_run` |
+| `tests/` | unit and private-socket tmux integration suites (`unittest discover -s tests -t .`) |
+| `.testbench.toml` | TestBench profiles (`unit`, `terminal`, `regression`) |
 | `docs/DESIGN.md` | architecture decision record, rejected alternatives, defect log |
+| `docs/adr/` | architecture decision records |
 | `docs/NOTES-tmux.md` | tmux and macOS mechanics the layout depends on |
 | `docs/shots/` | the product shots used above, with provenance |
 | `docs/case-study/` | the redesign from version 1 to version 3: PDF, report sources, evidence snapshot |
-| `scripts/tmux-attach` | optional terminal-open hook that starts or reattaches tmux |
+| `scripts/tmux-attach` | optional explicit attach helper with concurrency-safe session creation and workspace bootstrap |
+| `scripts/hermes-tab.conf` | tmux `Ctrl-b Shift-C` binding for an interactive Hermes tab with shell fallback |
 
 ## License
 
