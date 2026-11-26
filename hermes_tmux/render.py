@@ -802,6 +802,7 @@ def render(
                     sec_idx=sec_idx,
                 )
             else:
+                lead_before_blank = len(pen.lines)
                 if g_idx:
                     pen.blank()
                 batch_idx = len(pen.lines)
@@ -816,7 +817,7 @@ def render(
                         lambda w=worker, s=is_sel, b=branch, dl=d_lead: _running_rows(
                             pen, w, now, tabs, ascii_mode, selected=s, prefix=b, detail_lead=dl
                         ),
-                        lead_idx=batch_idx if idx == 0 else len(pen.lines),
+                        lead_idx=lead_before_blank if idx == 0 else len(pen.lines),
                         sec_idx=sec_idx,
                         batch_idx=batch_idx,
                     )
@@ -879,6 +880,7 @@ def render(
                     )
                     rendered_recent += 1
                 else:
+                    lead_before_blank = len(pen.lines)
                     if spaced and g_idx:
                         pen.blank()
                     batch_idx = len(pen.lines)
@@ -893,7 +895,7 @@ def render(
                             lambda w=worker, d=detail, s=is_sel, b=branch, dl=d_lead: _recent_rows(
                                 pen, w, now, tabs, ascii_mode, d, selected=s, prefix=b, detail_lead=dl
                             ),
-                            lead_idx=batch_idx if idx == 0 else len(pen.lines),
+                            lead_idx=lead_before_blank if idx == 0 else len(pen.lines),
                             sec_idx=sec_idx,
                             batch_idx=batch_idx,
                         )

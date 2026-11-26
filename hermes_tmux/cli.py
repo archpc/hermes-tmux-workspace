@@ -64,8 +64,8 @@ def _pane_env() -> Dict[str, str]:
     return _env.pane_env()
 
 
-def _ensure_state_dir(key: str) -> Path:
-    sdir = watch.session_dir(key)
+def _ensure_state_dir(key: str, home: Optional[Path] = None) -> Path:
+    sdir = watch.session_dir(key, home)
     sdir.mkdir(parents=True, exist_ok=True)
     return sdir
 
@@ -848,7 +848,7 @@ def cmd_worker(args) -> int:
     return 0
 
 
-def open_worker_tab(ref: str, home: Optional[Path] = None) -> Tuple[bool, str]:
+def open_worker_tab(ref: str, home: Optional[Path] = None, key: Optional[str] = None) -> Tuple[bool, str]:
     """Open (or focus) the live transcript tmux tab for ``ref``.
 
     Returns ``(ok, message)``.
@@ -861,8 +861,8 @@ def open_worker_tab(ref: str, home: Optional[Path] = None) -> Tuple[bool, str]:
     worker = _match_worker_by_ref(ref, all_workers)
     if worker is None:
         return False, "no worker matches %r (ids are in `hermes-tmux status`)" % ref
-    key = tmuxio.session_key()
-    _ensure_state_dir(key)
+    key = key or tmuxio.session_key()
+    _ensure_state_dir(key, home)
     layout = watch.read_layout(key, home)
     tab = (layout.get("tabs") or {}).get(worker.key)
     if isinstance(tab, dict) and tmuxio.pane_exists(tab.get("pane") or ""):

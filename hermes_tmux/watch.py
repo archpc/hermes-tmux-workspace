@@ -1464,7 +1464,7 @@ def run_follow(home: Optional[Path] = None, key: Optional[str] = None) -> int:
                         status_until = time.monotonic() + 5.0
                     elif act_name == "tab":
                         from . import cli as cli_mod
-                        ok, msg = cli_mod.open_worker_tab(act_target, home=home)
+                        ok, msg = cli_mod.open_worker_tab(act_target, home=home, key=key)
                         status_message = msg
                         status_error = not ok
                         status_until = time.monotonic() + 4.0
