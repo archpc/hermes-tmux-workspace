@@ -399,20 +399,28 @@ def _excerpt(text: Any) -> str:
 def _title_line(pen: _Pen, worker: Any, kind: str, tabs: Optional[Dict[str, Any]],
                 ascii_mode: bool, right: Sequence[Tuple[str, Tuple[str, ...]]] = (),
                 title_codes: Tuple[str, ...] = (BOLD,),
-                glyph_colour: Optional[int] = None) -> None:
+                glyph_colour: Optional[int] = None,
+                selected: bool = False) -> None:
     """Glyph, task title, and whatever is pinned to the right edge."""
     right = list(right) + _tab_segment(worker, tabs, bool(right))
     room = pen.width - 4 - sum(labels.cell_width(t) for t, _ in right) - (2 if right else 0)
     colour = labels.colour(kind) if glyph_colour is None else glyph_colour
-    pen.split([("  ", ()), (labels.glyph(kind, ascii_mode) + " ", (_fg(colour),)),
-               (_fit(labels.title(getattr(worker, "goal", "")), room, ascii_mode), title_codes)],
+    if selected:
+        lead = ("> " if ascii_mode else "\u25b8 ", (BOLD, _fg(39)))
+        t_codes = tuple(dict.fromkeys(title_codes + (BOLD,)))
+    else:
+        lead = ("  ", ())
+        t_codes = title_codes
+    pen.split([lead, (labels.glyph(kind, ascii_mode) + " ", (_fg(colour),)),
+               (_fit(labels.title(getattr(worker, "goal", "")), room, ascii_mode), t_codes)],
               right)
 
 
 def _running_rows(pen: _Pen, worker: Any, now: datetime,
-                  tabs: Optional[Dict[str, Any]], ascii_mode: bool) -> None:
+                  tabs: Optional[Dict[str, Any]], ascii_mode: bool,
+                  selected: bool = False) -> None:
     kind = labels.state_kind(_state_label(worker, now))
-    _title_line(pen, worker, kind, tabs, ascii_mode)
+    _title_line(pen, worker, kind, tabs, ascii_mode, selected=selected)
     sep = " | " if ascii_mode else " \u00b7 "
     wide, narrow = pen.width >= 90, pen.width < 60
     tools = getattr(worker, "tool_count", 0) or 0
@@ -442,8 +450,9 @@ def _running_rows(pen: _Pen, worker: Any, now: datetime,
 
 
 def _attention_rows(pen: _Pen, worker: Any, now: datetime,
-                    tabs: Optional[Dict[str, Any]], ascii_mode: bool) -> None:
-    _title_line(pen, worker, "fail", tabs, ascii_mode)
+                    tabs: Optional[Dict[str, Any]], ascii_mode: bool,
+                    selected: bool = False) -> None:
+    _title_line(pen, worker, "fail", tabs, ascii_mode, selected=selected)
     reason = _clean(getattr(worker, "exit_reason", None)) or _clean(getattr(worker, "state", ""))
     # "run ended", not "task failed": this line states how the agent run
     # stopped, which Hermes recorded. Whether the work itself is good is not
@@ -466,13 +475,13 @@ def _attention_rows(pen: _Pen, worker: Any, now: datetime,
 
 
 def _recent_rows(pen: _Pen, worker: Any, now: datetime, tabs: Optional[Dict[str, Any]],
-                 ascii_mode: bool, detail: bool) -> None:
+                 ascii_mode: bool, detail: bool, selected: bool = False) -> None:
     kind = labels.state_kind(_state_label(worker, now))
     reason = _clean(getattr(worker, "exit_reason", None)).lower()
     cut_short = kind == "done" and reason not in ("", "completed", "done", "success")
     _title_line(pen, worker, kind, tabs, ascii_mode,
                 right=[(_ago(worker, now), (_fg(244),))], title_codes=(),
-                glyph_colour=214 if cut_short else None)
+                glyph_colour=214 if cut_short else None, selected=selected)
     if not detail:
         return
     sep = " | " if ascii_mode else " \u00b7 "
@@ -530,6 +539,50 @@ def _section(pen: _Pen, name: str) -> None:
     pen.line(("  " + name, (_fg(244),)))
 
 
+def _controls_footer(
+    pen: _Pen,
+    *,
+    has_workers: bool,
+    status_message: str = "",
+    status_error: bool = False,
+) -> Dict[str, Tuple[int, int, int]]:
+    """Draw the quiet interactive transcript controls bar and return 0-margin hitboxes.
+
+    Returns ``action -> (row_1based, col_start_1based, col_end_1based)`` before
+    horizontal centring.
+    """
+    items = [
+        ("open", "[o] Open"),
+        ("finder", "[f] Finder"),
+        ("copy", "[c] Copy"),
+    ]
+    row = len(pen.lines) + 1
+    segs: List[Tuple[str, Tuple[str, ...]]] = [("  ", ())]
+    col = 3  # 1-based column after leading 2 spaces
+    boxes: Dict[str, Tuple[int, int, int]] = {}
+    btn_codes: Tuple[str, ...] = (_fg(39),) if has_workers else (_fg(243),)
+    for idx, (action, label) in enumerate(items):
+        if idx:
+            segs.append(("  ", ()))
+            col += 2
+        w = labels.cell_width(label)
+        if col <= pen.width:
+            end = min(pen.width, col + w - 1)
+            boxes[action] = (row, col, end)
+        segs.append((label, btn_codes))
+        col += w
+    if has_workers and pen.width >= 54:
+        hint = "j/k select"
+        pen.split(segs, [(hint, (_fg(243),))])
+    else:
+        pen.line(*segs)
+    msg = _clean(status_message)
+    if msg:
+        msg_codes = (_fg(203),) if status_error else (_fg(246),)
+        pen.line(("  " + _fit(msg, max(1, pen.width - 2), ascii_mode=True), msg_codes))
+    return boxes
+
+
 # --------------------------------------------------------------------------- #
 # public API
 # --------------------------------------------------------------------------- #
@@ -550,6 +603,11 @@ def render(
     since: Any = None,
     ascii_mode: bool = False,
     recent_rows: int = RECENT_ROWS,
+    selected_key: Optional[str] = None,
+    controls: bool = False,
+    status_message: str = "",
+    status_error: bool = False,
+    hit_map: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Render the agents overview.
 
@@ -566,21 +624,47 @@ def render(
     if now is None:
         now = datetime.now()
     worker_list: List[Any] = [w for w in workers if w is not None]
+    if hit_map is not None:
+        hit_map.clear()
+        hit_map["worker_order"] = []
+        hit_map["row_to_worker"] = {}
+        hit_map["controls"] = {}
     if not worker_list or _clean(note):
-        return render_empty(width=width, live_root=live_root, note=note,
-                            colour=colour, session_label=session_label,
-                            ascii_mode=ascii_mode)
+        return render_empty(
+            width=width, height=height, live_root=live_root, note=note,
+            colour=colour, session_label=session_label,
+            ascii_mode=ascii_mode, controls=controls,
+            status_message=status_message, status_error=status_error,
+            hit_map=hit_map,
+        )
 
     pen = _Pen(min(width, MAX_CONTENT_WIDTH), colour)
     groups = classify(worker_list, now, seen, since)
     _header(pen, summary(groups, now), session_label, ascii_mode)
+
+    worker_order: List[str] = []
+    row_to_worker: Dict[int, str] = {}
+
+    def _record_worker(worker: Any, draw_fn) -> None:
+        wkey = str(getattr(worker, "key", "") or "")
+        start_row = len(pen.lines) + 1
+        draw_fn()
+        end_row = len(pen.lines)
+        if wkey:
+            worker_order.append(wkey)
+            for r in range(start_row, end_row + 1):
+                row_to_worker[r] = wkey
 
     if groups["running"]:
         _section(pen, "RUNNING")
         for index, worker in enumerate(groups["running"]):
             if index:
                 pen.blank()
-            _running_rows(pen, worker, now, tabs, ascii_mode)
+            is_sel = bool(selected_key and str(getattr(worker, "key", "")) == selected_key)
+            _record_worker(
+                worker,
+                lambda w=worker, s=is_sel: _running_rows(pen, w, now, tabs, ascii_mode, selected=s),
+            )
     else:
         pen.blank()
         pen.line(("  Nothing running.", ()))
@@ -590,18 +674,24 @@ def render(
         for index, worker in enumerate(groups["attention"]):
             if index:
                 pen.blank()
-            _attention_rows(pen, worker, now, tabs, ascii_mode)
+            is_sel = bool(selected_key and str(getattr(worker, "key", "")) == selected_key)
+            _record_worker(
+                worker,
+                lambda w=worker, s=is_sel: _attention_rows(pen, w, now, tabs, ascii_mode, selected=s),
+            )
+
+    footer_reserve = (2 + (1 if _clean(status_message) else 0)) if controls else 0
 
     recent = groups["recent"]
     if recent:
         limit = max(0, int(recent_rows))
         detail = True
         if height is not None:
-            # History takes what is left: the section header (2 rows) and the
-            # "older" line (1) come out first, live sections are never trimmed,
-            # and a short pane drops the second line of each row before it
-            # drops rows.
-            left = int(height) - len(pen.lines) - 3
+            # History takes what is left: the section header (2 rows), the
+            # "older" line (1), and any interactive footer come out first; live
+            # sections are never trimmed, and a short pane drops the second line
+            # of each row before it drops rows.
+            left = int(height) - len(pen.lines) - 3 - footer_reserve
             detail = left >= 2 * min(limit, len(recent), 3)
             limit = max(0, min(limit, left // (2 if detail else 1)))
             spaced = detail and left >= 3 * min(limit, len(recent))
@@ -612,21 +702,63 @@ def render(
             for index, worker in enumerate(recent[:limit]):
                 if spaced and index:
                     pen.blank()
-                _recent_rows(pen, worker, now, tabs, ascii_mode, detail)
+                is_sel = bool(selected_key and str(getattr(worker, "key", "")) == selected_key)
+                _record_worker(
+                    worker,
+                    lambda w=worker, d=detail, s=is_sel: _recent_rows(
+                        pen, w, now, tabs, ascii_mode, d, selected=s
+                    ),
+                )
             hidden = len(recent) - limit
             if hidden > 0:
                 pen.line(("    + %d older" % hidden, (_fg(243),)),
                          ("  (hermes-tmux status --all)" if pen.width >= 60 else "", (_fg(243),)))
 
+    control_boxes: Dict[str, Tuple[int, int, int]] = {}
+    if controls:
+        footer_lines_needed = 1 + (1 if _clean(status_message) else 0)
+        if height is not None:
+            max_body = max(0, int(height) - footer_lines_needed - 1)
+            if len(pen.lines) > max_body:
+                pen.lines = pen.lines[:max_body]
+                row_to_worker = {r: k for r, k in row_to_worker.items() if r <= max_body}
+                visible_keys = set(row_to_worker.values())
+                worker_order = [k for k in worker_order if k in visible_keys]
+            if len(pen.lines) < max(0, int(height) - footer_lines_needed):
+                pen.blank()
+        else:
+            pen.blank()
+        control_boxes = _controls_footer(
+            pen,
+            has_workers=bool(worker_order),
+            status_message=status_message,
+            status_error=status_error,
+        )
+
     lines = pen.lines
     if height is not None and len(lines) > int(height):
         lines = lines[:max(0, int(height))]
+        row_to_worker = {r: k for r, k in row_to_worker.items() if r <= len(lines)}
+        control_boxes = {
+            act: box for act, box in control_boxes.items() if box[0] <= len(lines)
+        }
+    margin = max(0, (width - pen.width) // 2)
+    if hit_map is not None:
+        hit_map["worker_order"] = worker_order
+        hit_map["row_to_worker"] = row_to_worker
+        hit_map["controls"] = {
+            act: (row, c1 + margin, c2 + margin)
+            for act, (row, c1, c2) in control_boxes.items()
+        }
     return "\n".join(_centre(lines, width, pen.width))
 
 
-def render_empty(*, width: int = 110, live_root: Optional[str] = None,
+def render_empty(*, width: int = 110, height: Optional[int] = None,
+                 live_root: Optional[str] = None,
                  note: str = "", colour: bool = False, session_label: str = "",
-                 ascii_mode: bool = False) -> str:
+                 ascii_mode: bool = False, controls: bool = False,
+                 status_message: str = "", status_error: bool = False,
+                 hit_map: Optional[Dict[str, Any]] = None) -> str:
     """Render the block shown when no delegations are visible."""
     width = int(width) if isinstance(width, int) else 110
     pen = _Pen(min(max(1, width), MAX_CONTENT_WIDTH), colour)
@@ -643,4 +775,35 @@ def render_empty(*, width: int = 110, live_root: Optional[str] = None,
                   "and a row on this page.", (_fg(244),)))
     pen.blank()
     pen.line(("  live root: " + root, (_fg(243),)))
-    return "\n".join(_centre(pen.lines, max(1, width), pen.width))
+    control_boxes: Dict[str, Tuple[int, int, int]] = {}
+    if controls:
+        footer_lines_needed = 1 + (1 if _clean(status_message) else 0)
+        if height is not None:
+            max_body = max(0, int(height) - footer_lines_needed - 1)
+            if len(pen.lines) > max_body:
+                pen.lines = pen.lines[:max_body]
+            if len(pen.lines) < max(0, int(height) - footer_lines_needed):
+                pen.blank()
+        else:
+            pen.blank()
+        control_boxes = _controls_footer(
+            pen,
+            has_workers=False,
+            status_message=status_message,
+            status_error=status_error,
+        )
+    lines = pen.lines
+    if height is not None and len(lines) > int(height):
+        lines = lines[:max(0, int(height))]
+        control_boxes = {
+            act: box for act, box in control_boxes.items() if box[0] <= len(lines)
+        }
+    margin = max(0, (max(1, width) - pen.width) // 2)
+    if hit_map is not None:
+        hit_map["worker_order"] = []
+        hit_map["row_to_worker"] = {}
+        hit_map["controls"] = {
+            act: (row, c1 + margin, c2 + margin)
+            for act, (row, c1, c2) in control_boxes.items()
+        }
+    return "\n".join(_centre(lines, max(1, width), pen.width))

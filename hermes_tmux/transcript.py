@@ -344,6 +344,197 @@ def quiet_tty():
     return restore
 
 
+def interactive_tty(*, mouse: bool = False):
+    """Put stdin into cbreak no-echo mode (preserving ISIG/OPOST) for live TUI keys.
+
+    When ``mouse=True``, enables SGR 1006 left-click/wheel reporting on stdout.
+    Never enable ``mouse=True`` in a scrolling log pane (``run_tail``), or tmux
+    mouse-wheel scrolling and drag-selection would be intercepted.
+    Returns a ``restore()`` callable that puts terminal attributes and mouse
+    mode back cleanly.
+    """
+    try:
+        import termios
+        fd = sys.stdin.fileno()
+        if not os.isatty(fd):
+            return lambda: None
+        saved = termios.tcgetattr(fd)
+        attrs = termios.tcgetattr(fd)
+        attrs[3] &= ~(termios.ECHO | termios.ICANON)
+        attrs[6][termios.VMIN] = 1
+        attrs[6][termios.VTIME] = 0
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    except Exception:
+        return lambda: None
+
+    mouse_on = False
+    if mouse:
+        try:
+            sys.stdout.write("\033[?1000h\033[?1006h")
+            sys.stdout.flush()
+            mouse_on = True
+        except (OSError, ValueError):
+            pass
+
+    def restore() -> None:
+        if mouse_on:
+            try:
+                sys.stdout.write("\033[?1006l\033[?1000l")
+                sys.stdout.flush()
+            except (OSError, ValueError):
+                pass
+        try:
+            termios.tcsetattr(fd, termios.TCSANOW, saved)
+        except Exception:
+            pass
+
+    return restore
+
+
+_SGR_MOUSE_RE = re.compile(r"^<(\d+);(\d+);(\d+)([Mm])$")
+
+
+class InputParser:
+    """Incremental parser for single keys, arrow keys, and SGR mouse events.
+
+    Consumes complete CSI, SS3, and string-terminated (OSC/DCS/SOS/PM/APC)
+    escape sequences so terminal responses (e.g. ``\\x1b]11;rgb:ffff/...\\x07``)
+    and unrelated keys (e.g. ``Ctrl-Right`` ``\\x1b[1;5C``) never misfire
+    ``c``/``o``/``f``.
+    """
+
+    _STRING_INTRODUCERS = frozenset(("]", "P", "X", "^", "_"))
+    _MAX_SEQ = 256
+
+    def __init__(self) -> None:
+        import codecs
+        self._decoder = codecs.getincrementaldecoder("utf-8")("ignore")
+        self._buf = ""
+        self._esc_at = 0.0
+
+    def feed(self, data: bytes) -> List[Tuple]:
+        now = time.monotonic()
+        if self._buf == "\x1b" and (now - self._esc_at) > 0.05:
+            self._buf = ""
+        if not data:
+            return []
+        self._buf += self._decoder.decode(data, final=False)
+        events: List[Tuple] = []
+        buf = self._buf
+        i = 0
+        n = len(buf)
+        while i < n:
+            ch = buf[i]
+            if ch == "\x1b":
+                if i + 1 >= n:
+                    self._esc_at = now
+                    break  # wait for next byte
+                nxt = buf[i + 1]
+                if nxt == "[":
+                    # CSI sequence: \x1b[ <params> <final 0x40..0x7E>
+                    j = i + 2
+                    while j < n and not ("@" <= buf[j] <= "~"):
+                        j += 1
+                    if j >= n:
+                        if n - i > 32:
+                            i += 2  # drop malformed runaway sequence
+                            continue
+                        break  # incomplete CSI
+                    body = buf[i + 2:j]
+                    final = buf[j]
+                    i = j + 1
+                    if not body and final == "A":
+                        events.append(("key", "up"))
+                    elif not body and final == "B":
+                        events.append(("key", "down"))
+                    elif final in ("M", "m") and body.startswith("<"):
+                        m = _SGR_MOUSE_RE.match(body + final)
+                        if m:
+                            btn, col, row, kind = (
+                                int(m.group(1)),
+                                int(m.group(2)),
+                                int(m.group(3)),
+                                m.group(4),
+                            )
+                            if kind == "M":
+                                if btn == 0:
+                                    events.append(("click", col, row))
+                                elif btn == 64:
+                                    events.append(("wheel", "up"))
+                                elif btn == 65:
+                                    events.append(("wheel", "down"))
+                    continue
+                if nxt == "O":
+                    if i + 2 >= n:
+                        break
+                    final = buf[i + 2]
+                    i += 3
+                    if final == "A":
+                        events.append(("key", "up"))
+                    elif final == "B":
+                        events.append(("key", "down"))
+                    continue
+                if nxt in self._STRING_INTRODUCERS:
+                    # OSC/DCS/SOS/PM/APC: terminated by BEL (\x07) or ST (\x1b\\).
+                    j = i + 2
+                    end_pos = -1
+                    while j < n:
+                        if buf[j] == "\x07":
+                            end_pos = j + 1
+                            break
+                        if buf[j] == "\x1b":
+                            if j + 1 >= n:
+                                break  # might be split ST (\x1b\\)
+                            if buf[j + 1] == "\\":
+                                end_pos = j + 2
+                                break
+                        j += 1
+                    if end_pos != -1:
+                        i = end_pos
+                        continue
+                    if n - i > self._MAX_SEQ:
+                        i = n  # drop runaway unterminated string sequence
+                        break
+                    break  # wait for terminator
+                # Bare ESC or Alt+key: skip ESC + following char so Alt-c doesn't misfire.
+                i += 2
+                continue
+            low = ch.lower()
+            if low in ("o", "f", "c", "j", "k"):
+                events.append(("key", low))
+            i += 1
+        self._buf = buf[i:]
+        return events
+
+
+def read_stdin_nonblocking(fd: int) -> Tuple[bytes, bool]:
+    """Read all currently available bytes from ``fd`` without blocking.
+
+    Returns ``(data, eof)``.
+    """
+    import select as _select
+    chunks: List[bytes] = []
+    eof = False
+    while True:
+        try:
+            r, _, _ = _select.select([fd], [], [], 0)
+        except (OSError, ValueError):
+            break
+        if not r:
+            break
+        try:
+            chunk = os.read(fd, 1024)
+        except OSError:
+            break
+        if not chunk:
+            eof = True
+            break
+        chunks.append(chunk)
+        if len(chunk) < 1024:
+            break
+    return b"".join(chunks), eof
+
+
 def _emit(lines: List[str]) -> bool:
     if not lines:
         return True
@@ -398,8 +589,23 @@ def _discover_session_id(path: str) -> Optional[str]:
     return None
 
 
+def _notify_pane(pane_id: str, message: str) -> None:
+    """Surface action feedback without polluting a scrolling transcript pane."""
+    if pane_id:
+        from . import tmuxio
+        rc, _ = tmuxio.run("display-message", "-t", pane_id, "hermes-tmux: %s" % message)
+        if rc == 0:
+            return
+    try:
+        sys.stderr.write("hermes-tmux: %s\n" % message)
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
+
+
 def run_tail(path: str, follow: bool = True) -> int:
     """Print the transcript at ``path`` readably and keep following it."""
+    import signal
     colour = colour_enabled()
     ascii_mode = labels.ascii_only()
     fmt = Formatter(_pane_width(), colour, ascii_mode)
@@ -407,31 +613,57 @@ def run_tail(path: str, follow: bool = True) -> int:
     # No cursor and no echo while following: the pane is a view, and a
     # blinking block invites typing. Both are put back on the way out, because
     # this command also runs in a reader's own shell.
+    # Use cbreak (never app mouse mode) when stdin is a TTY so single-key
+    # transcript controls (o/f/c) work while tmux scrolling & copy-mode stay intact.
     restore = lambda: None
-    if colour and follow:
-        sys.stdout.write("\033[?25l")
-        restore = quiet_tty()
-    header_lines = [style("transcript: %s" % labels.defuse(path), DIM)]
-    sid = _discover_session_id(path)
-    if sid:
-        safe_sid = labels.defuse(sid)
-        header_lines.append(
-            style("session: %s  (full record: hermes sessions export %s)" % (safe_sid, safe_sid), DIM)
-        )
-    header_lines.append("")
-    if not _emit(header_lines):
-        return 0
+    cursor_hidden = False
+    stdin_fd: Optional[int] = None
+    if follow:
+        try:
+            fd = sys.stdin.fileno()
+            if os.isatty(fd):
+                stdin_fd = fd
+        except (OSError, ValueError, AttributeError):
+            stdin_fd = None
 
-    pane_id = os.environ.get("TMUX_PANE", "")
-    # The kernel reports appends, so a new line shows at once; the timeout only
-    # bounds the pane-liveness check and the lookahead flush.
     from .watch import WatchSet
     watcher = WatchSet()
-    offset = 0
-    pending = b""
-    ident = None          # (st_dev, st_ino) of the file being followed
-    last_pane_check = time.time()
     try:
+        if colour and follow:
+            sys.stdout.write("\033[?25l")
+            cursor_hidden = True
+        if follow:
+            restore = interactive_tty(mouse=False) if stdin_fd is not None else quiet_tty()
+            def _stop(*_args):
+                raise KeyboardInterrupt
+            for _sig in (signal.SIGTERM, signal.SIGHUP):
+                try:
+                    signal.signal(_sig, _stop)
+                except (OSError, ValueError):
+                    pass
+        header_lines = [style("transcript: %s" % labels.defuse(path), DIM)]
+        sid = _discover_session_id(path)
+        if sid:
+            safe_sid = labels.defuse(sid)
+            header_lines.append(
+                style("session: %s  (full record: hermes sessions export %s)" % (safe_sid, safe_sid), DIM)
+            )
+        if follow:
+            header_lines.append(
+                style("controls: [o] Open  [f] Finder  [c] Copy", DIM)
+            )
+        header_lines.append("")
+        if not _emit(header_lines):
+            return 0
+
+        pane_id = os.environ.get("TMUX_PANE", "")
+        if stdin_fd is not None:
+            watcher.watch_stdin(stdin_fd)
+        parser = InputParser()
+        offset = 0
+        pending = b""
+        ident = None          # (st_dev, st_ino) of the file being followed
+        last_pane_check = time.time()
         while True:
             try:
                 stat = os.stat(path)
@@ -487,7 +719,22 @@ def run_tail(path: str, follow: bool = True) -> int:
             p_obj = Path(path)
             watcher.sync([p_obj.parent] if p_obj.parent.is_dir() else [], [p_obj])
             # Nothing new within one wait: a held line was not a preview.
-            if not watcher.wait(_POLL_S) and not _emit(fmt.flush()):
+            fired = watcher.wait(_POLL_S)
+            if watcher.stdin_ready and stdin_fd is not None:
+                raw_in, eof = read_stdin_nonblocking(stdin_fd)
+                if eof:
+                    watcher.unwatch_stdin()
+                    stdin_fd = None
+                for ev in parser.feed(raw_in):
+                    if ev[0] == "key" and ev[1] in ("o", "f", "c"):
+                        action = {"o": "open", "f": "finder", "c": "copy"}[ev[1]]
+                        _notify_pane(
+                            pane_id,
+                            "Copying transcript..." if action == "copy" else "Exporting transcript...",
+                        )
+                        _ok, msg, _exported = run_transcript_action(action, log_path=path)
+                        _notify_pane(pane_id, msg)
+            elif not fired and not _emit(fmt.flush()):
                 return 0
             now = time.time()
             if pane_id and now - last_pane_check >= _PANE_CHECK_S:
@@ -502,7 +749,7 @@ def run_tail(path: str, follow: bool = True) -> int:
     finally:
         watcher.close()
         restore()
-        if colour and follow:
+        if cursor_hidden:
             try:
                 sys.stdout.write("\033[?25h")
                 sys.stdout.flush()
@@ -849,3 +1096,266 @@ def emit_transcript_output(
     except BrokenPipeError:
         return 0
     return 0
+
+
+# --------------------------------------------------------------------------- transcript actions
+
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _safe_token(value: str, fallback: str = "unknown") -> str:
+    cleaned = _SAFE_NAME_RE.sub("_", (value or "").strip()).strip("._-")
+    return cleaned or fallback
+
+
+def _fmt_size(byte_count: int) -> str:
+    if byte_count < 1024:
+        return "%d B" % byte_count
+    if byte_count < 1024 * 1024:
+        return "%.1f KB" % (byte_count / 1024.0)
+    return "%.1f MB" % (byte_count / (1024.0 * 1024.0))
+
+
+def _match_worker_by_ref(raw_ref: str, workers: List) -> Optional[object]:
+    ref = raw_ref.replace("deleg_", "")
+    matches = [
+        w for w in workers
+        if ref in ("%s#%s" % (w.delegation_id[-8:], w.task_index))
+        or ref == w.delegation_id[-8:]
+        or raw_ref == w.key
+        or raw_ref == w.delegation_id
+        or (w.session_id and raw_ref == w.session_id)
+    ]
+    if len({w.key for w in matches}) > 1 and "#" not in ref:
+        matches = [w for w in matches if w.task_index == 0] or matches[:1]
+    return matches[0] if matches else None
+
+
+def _match_worker_by_log(log_path: str, workers: List) -> Optional[object]:
+    try:
+        target = str(Path(log_path).expanduser().resolve())
+    except OSError:
+        target = os.path.abspath(log_path)
+    for w in workers:
+        lp = getattr(w, "log_path", None) or getattr(w, "_log_path", None)
+        if not lp:
+            continue
+        try:
+            cand = str(Path(lp).expanduser().resolve())
+        except OSError:
+            cand = os.path.abspath(lp)
+        if cand == target:
+            return w
+    return None
+
+
+def resolve_worker_transcript(
+    *,
+    worker=None,
+    ref: Optional[str] = None,
+    log_path: Optional[str] = None,
+    home: Optional[Path] = None,
+) -> Tuple[Optional[str], Optional[str], Optional[Dict[str, str]]]:
+    """Resolve a worker/log/session ref and render its authoritative Markdown.
+
+    Reuses ``state.load_workers`` and ``export_session_markdown`` (including
+    authoritative Hermes runtime delegation). Never creates files and never
+    mutates ``state.db``.
+    Returns ``(markdown_text, error_message, metadata_dict)``.
+    """
+    from . import state as state_mod
+
+    raw_ref = (ref or "").strip()
+    target_worker = worker
+    if target_worker is None and (raw_ref or log_path):
+        all_workers = state_mod.load_workers(home=home, limit=-1)
+        if raw_ref:
+            target_worker = _match_worker_by_ref(raw_ref, all_workers)
+        elif log_path:
+            target_worker = _match_worker_by_log(log_path, all_workers)
+
+    active_note: Optional[str] = None
+    is_active = False
+    if target_worker is not None:
+        session_id = (getattr(target_worker, "session_id", None) or "").strip()
+        candidate_log = log_path or getattr(target_worker, "log_path", None)
+        if not session_id and candidate_log:
+            session_id = (_discover_session_id(str(candidate_log)) or "").strip()
+        if not session_id:
+            msg = "worker %s has no recorded session_id" % getattr(target_worker, "key", "?")
+            lp = getattr(target_worker, "log_path", None) or log_path
+            if lp:
+                msg += " (live log: %s)" % lp
+            return None, msg, None
+        wstate = (getattr(target_worker, "state", None) or "").lower()
+        if wstate in state_mod.NON_TERMINAL_DB_STATES:
+            is_active = True
+            active_note = (
+                "> Note: worker `%s` is still %s; showing committed messages from SessionDB so far."
+                % (getattr(target_worker, "key", "?"), getattr(target_worker, "state", "running"))
+            )
+        meta: Dict[str, str] = {
+            "session_id": session_id,
+            "worker_key": str(getattr(target_worker, "key", "") or ""),
+            "delegation_id": str(getattr(target_worker, "delegation_id", "") or ""),
+            "task_index": str(getattr(target_worker, "task_index", 0)),
+            "log_path": str(getattr(target_worker, "log_path", None) or log_path or ""),
+            "active": "1" if is_active else "0",
+        }
+    elif log_path:
+        session_id = (_discover_session_id(log_path) or "").strip()
+        if not session_id:
+            return None, "transcript %s has no recorded session_id" % Path(log_path).name, None
+        meta = {
+            "session_id": session_id,
+            "worker_key": "",
+            "delegation_id": "",
+            "task_index": "",
+            "log_path": str(log_path),
+            "active": "0",
+        }
+    elif raw_ref:
+        session_id = raw_ref
+        meta = {
+            "session_id": session_id,
+            "worker_key": "",
+            "delegation_id": "",
+            "task_index": "",
+            "log_path": "",
+            "active": "0",
+        }
+    else:
+        return None, "no worker selected", None
+
+    md, err = export_session_markdown(session_id, home=home, active_note=active_note)
+    if err or md is None:
+        if target_worker is not None:
+            msg = "%s (worker %s)" % (err or "session not found", getattr(target_worker, "key", "?"))
+            lp = getattr(target_worker, "log_path", None) or log_path
+            if lp:
+                msg += " (live log: %s)" % lp
+            return None, msg, None
+        if raw_ref:
+            return None, (
+                "no worker or session matches %r (%s; ids are in `hermes-tmux status`)"
+                % (raw_ref, err or "not found")
+            ), None
+        return None, err or "session not found", None
+
+    return md, None, meta
+
+
+def _export_filename(meta: Dict[str, str]) -> str:
+    deleg = meta.get("delegation_id", "")
+    tidx = meta.get("task_index", "")
+    sid = meta.get("session_id", "")
+    sid_short = _safe_token(sid[-12:] if len(sid) > 12 else sid, "session")
+    if deleg:
+        deleg_short = _safe_token(deleg.replace("deleg_", "")[-12:], "worker")
+        idx_tok = _safe_token(tidx, "0")
+        return "worker-%s-task-%s-%s.md" % (deleg_short, idx_tok, sid_short)
+    return "session-%s.md" % _safe_token(sid, "transcript")
+
+
+def exports_dir(home: Optional[Path] = None) -> Path:
+    from .watch import state_root
+    return state_root(home) / "exports"
+
+
+def write_transcript_export(
+    markdown: str,
+    meta: Dict[str, str],
+    *,
+    home: Optional[Path] = None,
+) -> Tuple[Optional[Path], Optional[str]]:
+    """Atomically write authoritative Markdown into ``<HERMES_HOME>/cache/hermes-tmux/exports/``."""
+    from .watch import atomic_write
+
+    target_dir = exports_dir(home)
+    target = target_dir / _export_filename(meta)
+    payload = markdown if markdown.endswith("\n") else (markdown + "\n")
+    if not atomic_write(target, payload):
+        return None, "could not write transcript export to %s" % target
+    return target, None
+
+
+def _run_cmd(argv: List[str], *, input_text: Optional[str] = None, runner=None):
+    fn = subprocess.run if runner is None else runner
+    kwargs = {"capture_output": True, "text": True, "timeout": 10}
+    if input_text is not None:
+        kwargs["input"] = input_text
+    return fn(argv, **kwargs)
+
+
+def run_transcript_action(
+    action: str,
+    *,
+    worker=None,
+    ref: Optional[str] = None,
+    log_path: Optional[str] = None,
+    home: Optional[Path] = None,
+    runner=None,
+) -> Tuple[bool, str, Optional[Path]]:
+    """Execute one transcript control action: ``open``, ``finder``, or ``copy``.
+
+    * ``open``: export authoritative Markdown and open in CotEditor, falling back
+      to the default editor via ``open <path>`` (then ``open -t <path>``).
+    * ``finder``: export authoritative Markdown and reveal via ``open -R <path>``.
+    * ``copy``: copy full authoritative Markdown to clipboard via ``pbcopy`` with
+      zero file or export-directory creation.
+
+    Returns ``(ok, human_message, exported_path_or_none)``.
+    """
+    act = (action or "").strip().lower()
+    if act not in ("open", "finder", "copy"):
+        return False, "unknown transcript action: %r" % action, None
+
+    md, err, meta = resolve_worker_transcript(
+        worker=worker, ref=ref, log_path=log_path, home=home
+    )
+    if err or md is None or meta is None:
+        return False, "Transcript unavailable: %s" % (err or "not found"), None
+
+    if act == "copy":
+        try:
+            proc = _run_cmd(["pbcopy"], input_text=md, runner=runner)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, "Copy failed: %s" % exc, None
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip() or ("exit %d" % proc.returncode)
+            return False, "Copy failed: %s" % detail, None
+        return True, "Copied transcript (%s)" % _fmt_size(len(md.encode("utf-8"))), None
+
+    exported, write_err = write_transcript_export(md, meta, home=home)
+    if write_err or exported is None:
+        return False, write_err or "Export failed", None
+
+    if act == "finder":
+        try:
+            proc = _run_cmd(["open", "-R", str(exported)], runner=runner)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, "Finder reveal failed: %s" % exc, exported
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip() or ("exit %d" % proc.returncode)
+            return False, "Finder reveal failed: %s" % detail, exported
+        return True, "Revealed in Finder: %s" % exported.name, exported
+
+    # act == "open": CotEditor first, then default editor fallback.
+    try:
+        proc = _run_cmd(["open", "-a", "CotEditor", str(exported)], runner=runner)
+        if proc.returncode == 0:
+            return True, "Opened in CotEditor: %s" % exported.name, exported
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    last_detail = ""
+    for fallback_argv in (["open", str(exported)], ["open", "-t", str(exported)]):
+        try:
+            proc = _run_cmd(fallback_argv, runner=runner)
+            if proc.returncode == 0:
+                return True, "Opened in default editor: %s" % exported.name, exported
+            last_detail = (proc.stderr or proc.stdout or "").strip() or ("exit %d" % proc.returncode)
+        except (OSError, subprocess.SubprocessError) as exc:
+            last_detail = str(exc)
+
+    return False, "Open failed: %s" % (last_detail or "no editor available"), exported

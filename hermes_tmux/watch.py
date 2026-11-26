@@ -217,6 +217,8 @@ class WatchSet:
         self._dir_inos: Dict[str, Tuple[int, int]] = {}
         self._file_inos: Dict[str, Tuple[int, int]] = {}
         self.signal_woke: bool = False
+        self.stdin_ready: bool = False
+        self._stdin_fd: Optional[int] = None
         self.fired_fds: set = set()
 
     def close(self) -> None:
@@ -341,11 +343,36 @@ class WatchSet:
             pass
         return got
 
+    def watch_stdin(self, fd: int) -> None:
+        """Watch ``fd`` for readable terminal input alongside file/dir vnodes."""
+        try:
+            self.kq.control(
+                [select.kevent(fd, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD)],
+                0, 0,
+            )
+            self._stdin_fd = fd
+        except (OSError, ValueError):
+            self._stdin_fd = None
+
+    def unwatch_stdin(self) -> None:
+        fd = self._stdin_fd
+        self._stdin_fd = None
+        if fd is None:
+            return
+        try:
+            self.kq.control(
+                [select.kevent(fd, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_DELETE)],
+                0, 0,
+            )
+        except (OSError, ValueError):
+            pass
+
     def clear_fired(self) -> None:
         self.fired_fds.clear()
 
     def wait(self, timeout: Optional[float]) -> int:
         self.signal_woke = False
+        self.stdin_ready = False
         try:
             events = self.kq.control(None, 64, timeout)
         except OSError as exc:
@@ -355,6 +382,8 @@ class WatchSet:
             return 0
         for ev in events:
             self.fired_fds.add(ev.ident)
+            if self._stdin_fd is not None and ev.ident == self._stdin_fd and ev.filter == select.KQ_FILTER_READ:
+                self.stdin_ready = True
         self.signal_woke = self._drain_wake()
         return len(events)
 
@@ -574,11 +603,12 @@ def pane_header(worker, kind: str, ascii_mode: bool = False) -> str:
             ("  #[fg=colour246#,nobold]" + labels.tmux_escape(meta)) if meta else "")
         return text, visible
 
+    controls_hint = "o Open | f Finder | c Copy" if ascii_mode else "o Open \u00b7 f Finder \u00b7 c Copy"
     variants = [
-        variant(True, 96, [model, timing,
+        variant(True, 84, [model, timing,
                            "%d tool%s" % (tools, "" if tools == 1 else "s") if tools else "",
-                           key]),
-        variant(True, 60, [model, timing]),
+                           key, controls_hint]),
+        variant(True, 60, [model, timing, "o/f/c"]),
         variant(True, 46, [timing]),
     ]
     # Each variant is used only where it fits whole (its own width plus the
@@ -982,7 +1012,12 @@ def load_view(key: str, home: Optional[Path] = None) -> Tuple[List, str, Dict]:
 def compose(key: str, home: Optional[Path] = None, session_label: str = "",
             width: int = 110, height: Optional[int] = None,
             colour: bool = False, *,
-            preloaded: Optional[Tuple[Sequence, str, Dict]] = None) -> str:
+            preloaded: Optional[Tuple[Sequence, str, Dict]] = None,
+            selected_key: Optional[str] = None,
+            controls: bool = False,
+            status_message: str = "",
+            status_error: bool = False,
+            hit_map: Optional[Dict] = None) -> str:
     """The overview text for this session at the given size."""
     from . import render as render_mod
     from .state import live_root
@@ -992,11 +1027,18 @@ def compose(key: str, home: Optional[Path] = None, session_label: str = "",
             workers, width=width, height=height, session_label=session_label,
             live_root=str(live_root(home)), note=note, colour=colour,
             tabs=tab_indexes(layout), seen=seen_keys(layout),
-            since=layout.get("created"), ascii_mode=bool(layout.get("ascii")))
+            since=layout.get("created"), ascii_mode=bool(layout.get("ascii")),
+            selected_key=selected_key, controls=controls,
+            status_message=status_message, status_error=status_error,
+            hit_map=hit_map)
     except Exception:
-        return render_mod.render_empty(width=width, live_root=str(live_root(home)),
+        return render_mod.render_empty(width=width, height=height,
+                                       live_root=str(live_root(home)),
                                        note=note or "overview renderer failed",
-                                       colour=colour)
+                                       colour=colour, controls=controls,
+                                       status_message=status_message,
+                                       status_error=status_error,
+                                       hit_map=hit_map)
 
 
 def render_and_publish(key: str, home: Optional[Path] = None,
@@ -1228,7 +1270,12 @@ def _draw(text: str, pane_id: str, size: Optional[Tuple[int, int]] = None) -> No
 
 def compose_for_pane(home: Optional[Path] = None, session_label: str = "",
                      pane_id: str = "", key: str = "", *,
-                     size: Optional[Tuple[int, int]] = None) -> str:
+                     size: Optional[Tuple[int, int]] = None,
+                     selected_key: Optional[str] = None,
+                     controls: bool = False,
+                     status_message: str = "",
+                     status_error: bool = False,
+                     hit_map: Optional[Dict] = None) -> str:
     """Render the overview at this pane's size, in colour when it can show it.
 
     The pane is the only consumer that knows its own size; ``render.txt`` stays
@@ -1238,7 +1285,26 @@ def compose_for_pane(home: Optional[Path] = None, session_label: str = "",
     width, height = (size if size is not None
                      else (tmuxio.pane_size(pane_id) if pane_id else (110, None)))
     return compose(key, home, session_label, width=width, height=height,
-                   colour=bool(pane_id) and colour_enabled())
+                   colour=bool(pane_id) and colour_enabled(),
+                   selected_key=selected_key, controls=controls,
+                   status_message=status_message, status_error=status_error,
+                   hit_map=hit_map)
+
+
+def _step_selection(order: Sequence[str], current: Optional[str], delta: int) -> Optional[str]:
+    if not order:
+        return None
+    if current not in order:
+        return order[0]
+    idx = order.index(current)
+    return order[(idx + delta) % len(order)]
+
+
+def _hit_control(hit_map: Dict, col: int, row: int) -> Optional[str]:
+    for action, (brow, c1, c2) in (hit_map.get("controls") or {}).items():
+        if row == brow and c1 <= col <= c2:
+            return action
+    return None
 
 
 def run_follow(home: Optional[Path] = None, key: Optional[str] = None) -> int:
@@ -1254,21 +1320,74 @@ def run_follow(home: Optional[Path] = None, key: Optional[str] = None) -> int:
     target = render_path(key, home)
     watcher = WatchSet()
     import signal
+    from .transcript import (
+        InputParser,
+        interactive_tty,
+        quiet_tty,
+        read_stdin_nonblocking,
+        run_transcript_action,
+    )
     restore = lambda: None
+    stdin_fd: Optional[int] = None
     if pane_id:
-        from .transcript import quiet_tty
-        restore = quiet_tty()
+        try:
+            fd = sys.stdin.fileno()
+            if os.isatty(fd):
+                stdin_fd = fd
+        except (OSError, ValueError, AttributeError):
+            stdin_fd = None
+        restore = interactive_tty(mouse=True) if stdin_fd is not None else quiet_tty()
+    if stdin_fd is not None:
+        watcher.watch_stdin(stdin_fd)
     # A resized pane is redrawn at its new size at once, not on the next wake.
     watcher.wake_on_signal(signal.SIGWINCH)
+
+    def _stop(*_args):
+        raise KeyboardInterrupt
+
+    for _sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(_sig, _stop)
+        except (OSError, ValueError):
+            pass
+
+    parser = InputParser()
+    selected_key: Optional[str] = None
+    status_message = ""
+    status_error = False
+    status_until = 0.0
+    hit_map: Dict = {}
     last_drawn: Optional[Tuple[str, int, int]] = None
     last_pass_mono = 0.0
     try:
         while True:
             if pane_id and not tmuxio.pane_exists(pane_id):
                 return 0
-            last_pass_mono = time.monotonic()
+            now_mono = time.monotonic()
+            if status_message and status_until > 0.0 and now_mono >= status_until:
+                status_message = ""
+                status_error = False
+                status_until = 0.0
+            last_pass_mono = now_mono
             size = tmuxio.pane_size(pane_id) if pane_id else None
-            text = compose_for_pane(home, session_label, pane_id, key, size=size)
+            show_controls = bool(pane_id)
+            text = compose_for_pane(
+                home, session_label, pane_id, key, size=size,
+                selected_key=selected_key, controls=show_controls,
+                status_message=status_message, status_error=status_error,
+                hit_map=hit_map,
+            )
+            order = hit_map.get("worker_order") or []
+            if show_controls and order and (selected_key not in order):
+                selected_key = order[0]
+                text = compose_for_pane(
+                    home, session_label, pane_id, key, size=size,
+                    selected_key=selected_key, controls=show_controls,
+                    status_message=status_message, status_error=status_error,
+                    hit_map=hit_map,
+                )
+            elif show_controls and not order:
+                selected_key = None
             if pane_id and size is not None:
                 frame_sig = (text, size[0], size[1])
                 if frame_sig != last_drawn:
@@ -1281,7 +1400,75 @@ def run_follow(home: Optional[Path] = None, key: Optional[str] = None) -> int:
             coord_up = coordinator_alive(key, home)
             dirs, files = collect_paths(home, include_db=not coord_up)
             watcher.sync([target.parent] + dirs, [target] + files)
-            fired = watcher.wait(_FOLLOW_RUNNING_WAKE_S if "RUNNING" in text else _FOLLOW_WAKE_S)
+            timeout = _FOLLOW_RUNNING_WAKE_S if "RUNNING" in text else _FOLLOW_WAKE_S
+            if status_message and status_until > 0.0:
+                timeout = min(timeout, max(0.1, status_until - time.monotonic()))
+            fired = watcher.wait(timeout)
+            if watcher.stdin_ready and stdin_fd is not None:
+                raw_in, eof = read_stdin_nonblocking(stdin_fd)
+                if eof:
+                    watcher.unwatch_stdin()
+                    stdin_fd = None
+                pending_action: Optional[Tuple[str, Optional[str]]] = None
+                for ev in parser.feed(raw_in):
+                    kind = ev[0]
+                    if kind == "key":
+                        k = ev[1]
+                        if k in ("j", "down"):
+                            selected_key = _step_selection(hit_map.get("worker_order") or [], selected_key, +1)
+                            status_message = ""
+                            status_error = False
+                            status_until = 0.0
+                        elif k in ("k", "up"):
+                            selected_key = _step_selection(hit_map.get("worker_order") or [], selected_key, -1)
+                            status_message = ""
+                            status_error = False
+                            status_until = 0.0
+                        elif k in ("o", "f", "c") and pending_action is None:
+                            pending_action = ({"o": "open", "f": "finder", "c": "copy"}[k], selected_key)
+                    elif kind == "wheel":
+                        delta = -1 if ev[1] == "up" else +1
+                        selected_key = _step_selection(hit_map.get("worker_order") or [], selected_key, delta)
+                        status_message = ""
+                        status_error = False
+                        status_until = 0.0
+                    elif kind == "click":
+                        col, row = ev[1], ev[2]
+                        act = _hit_control(hit_map, col, row)
+                        if act is not None:
+                            if pending_action is None:
+                                pending_action = (act, selected_key)
+                        else:
+                            clicked_worker = (hit_map.get("row_to_worker") or {}).get(row)
+                            if clicked_worker:
+                                selected_key = clicked_worker
+                                status_message = ""
+                                status_error = False
+                                status_until = 0.0
+                if pending_action is not None:
+                    act_name, act_target = pending_action
+                    if not act_target:
+                        status_message = "No worker selected"
+                        status_error = True
+                        status_until = time.monotonic() + 5.0
+                    else:
+                        busy_msg = "Copying transcript..." if act_name == "copy" else "Exporting transcript..."
+                        if pane_id and size is not None:
+                            busy_text = compose_for_pane(
+                                home, session_label, pane_id, key, size=size,
+                                selected_key=selected_key, controls=show_controls,
+                                status_message=busy_msg, status_error=False,
+                                hit_map=hit_map,
+                            )
+                            _draw(busy_text, pane_id, size=size)
+                            last_drawn = (busy_text, size[0], size[1])
+                        ok, msg, _exported = run_transcript_action(
+                            act_name, ref=act_target, home=home
+                        )
+                        status_message = msg
+                        status_error = not ok
+                        status_until = time.monotonic() + 6.0
+                continue
             if watcher.signal_woke:
                 last_drawn = None  # SIGWINCH: force immediate redraw at new size
                 continue
