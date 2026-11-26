@@ -25,6 +25,7 @@ and where it is. Lines that are not events are shown as written.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import shlex
@@ -580,6 +581,69 @@ def _open_readonly_store(home: Path):
         backend.close()
 
 
+def _find_hermes_python(agent_root: Optional[Path]) -> Optional[str]:
+    """Locate a Python 3.11+ interpreter capable of importing hermes-agent modules."""
+    candidates: List[str] = []
+    if agent_root is not None:
+        for rel in ("venv/bin/python", ".venv/bin/python"):
+            cand = agent_root / rel
+            if cand.is_file() and os.access(cand, os.X_OK):
+                candidates.append(str(cand))
+    for name in ("python3.14", "python3.13", "python3.12", "python3.11"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    current = os.path.realpath(sys.executable)
+    for cand in candidates:
+        if os.path.realpath(cand) != current:
+            return cand
+    return None
+
+
+def _export_via_hermes_python(
+    py_exe: str,
+    agent_root: Path,
+    sid: str,
+    target_home: Path,
+    active_note: Optional[str],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Delegate in-memory SessionDB markdown export to a compatible Python interpreter."""
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    code = (
+        "import json, sys; from pathlib import Path; "
+        "from hermes_tmux.transcript import export_session_markdown; "
+        "md, err = export_session_markdown(sys.argv[1], home=Path(sys.argv[2]), "
+        "active_note=(sys.argv[3] or None)); "
+        "sys.stdout.write(json.dumps({'md': md, 'err': err}))"
+    )
+    env = dict(os.environ)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (repo_root, str(agent_root), existing_pp) if p
+    )
+    env["HERMES_AGENT_ROOT"] = str(agent_root)
+    env["_HERMES_TMUX_EXPORT_SUBPROC"] = "1"
+    try:
+        proc = subprocess.run(
+            [py_exe, "-c", code, sid, str(target_home), active_note or ""],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, "could not invoke %s for SessionDB export: %s" % (py_exe, exc)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        msg = detail[-1] if detail else ("exit %d" % proc.returncode)
+        return None, "SessionDB export failed via %s: %s" % (py_exe, msg)
+    try:
+        payload = json.loads(proc.stdout)
+        return payload.get("md"), payload.get("err")
+    except (ValueError, TypeError) as exc:
+        return None, "invalid SessionDB export response: %s" % exc
+
+
 def export_session_markdown(
     session_id: str,
     *,
@@ -603,6 +667,13 @@ def export_session_markdown(
         return None, "SessionDB not found at %s" % db_path
 
     if not _ensure_hermes_agent_importable():
+        if not os.environ.get("_HERMES_TMUX_EXPORT_SUBPROC"):
+            agent_root = _find_hermes_agent_root()
+            py_exe = _find_hermes_python(agent_root)
+            if agent_root is not None and py_exe is not None:
+                return _export_via_hermes_python(
+                    py_exe, agent_root, sid, target_home, active_note
+                )
         return None, (
             "Hermes SessionDB modules not found "
             "(set HERMES_AGENT_ROOT or install ~/.hermes/hermes-agent)"
