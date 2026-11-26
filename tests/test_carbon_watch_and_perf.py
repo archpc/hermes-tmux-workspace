@@ -316,6 +316,73 @@ class WatchSetAndPerfRegressions(unittest.TestCase):
         self.assertEqual(done[0], 1, "unrelated WAL commits caused extra reconcile passes: %d" % done[0])
         self.assertGreaterEqual(len(passes), 2, "real async_delegations change did not trigger reconcile")
 
+    def test_collect_paths_sorts_by_mtime_so_small_hex_newest_dir_is_watched(self) -> None:
+        home = self.base / "mtimehome"
+        live = home / "cache" / "delegation" / "live"
+        live.mkdir(parents=True)
+        # Create 45 completed delegations with high hex names (older mtime)
+        base_t = time.time() - 500
+        for i in range(45):
+            d = live / f"deleg_ffff{i:04x}"
+            d.mkdir()
+            (d / "manifest.json").write_text(json.dumps({
+                "delegation_id": d.name,
+                "completed": "2026-11-12 08:00:00",
+                "tasks": [{"index": 0, "goal": "old", "status": "completed"}],
+            }), encoding="utf-8")
+            os.utime(d, (base_t + i, base_t + i))
+
+        # Create 1 newest delegation with smallest hex name `deleg_00000001`
+        newest = live / "deleg_00000001"
+        newest.mkdir()
+        mp = newest / "manifest.json"
+        mp.write_text(json.dumps({
+            "delegation_id": "deleg_00000001",
+            "completed": "2026-11-12 09:00:00",
+            "tasks": [{"index": 0, "goal": "newest", "status": "completed"}],
+        }), encoding="utf-8")
+        now_t = time.time()
+        os.utime(newest, (now_t, now_t))
+
+        _dirs, files = watch.collect_paths(home)
+        self.assertIn(mp, files)
+
+    def test_corrupt_layout_json_tolerated_by_reconcile_and_down(self) -> None:
+        home = self.base / "corrupthome"
+        key = "corrupt-key"
+        lp = watch.layout_path(key, home)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        lp.write_text("{truncated json", encoding="utf-8")
+        self.assertEqual(watch.read_layout(key, home), {})
+        with no_live_tmux(self.tmux_tmp), \
+             mock.patch.object(watch.tmuxio, "current_session_id", return_value=""):
+            res = watch.reconcile_tabs(key, [], home=home)
+            self.assertEqual(res, {})
+
+    def test_tests_run_self_invocation_and_lock_contention(self) -> None:
+        import fcntl
+        sdir = self.base / "sdir"
+        sdir.mkdir(parents=True)
+        # 1. Self-invocation from hx:tests calls suite_run.run directly instead of respawning
+        layout = {"aux": {"tests": "@99"}, "workers_window": "@1"}
+        with mock.patch.dict(os.environ, {"TMUX_PANE": "%77"}), \
+             mock.patch.object(cli.tmuxio, "list_panes", return_value=[{"pane_id": "%77", "ours": True}]), \
+             mock.patch("hermes_tmux.suite_run.run", return_value=0) as m_run, \
+             mock.patch("hermes_tmux.suite_run.testbench_binary", return_value="testbench"):
+            rc = cli._run_tests_in_aux("k", "$1", sdir, layout)
+            self.assertEqual(rc, 0)
+            m_run.assert_called_once()
+
+        # 2. Lock contention on tests-run.lock returns 1 immediately
+        lock_file = sdir / "tests-run.lock"
+        with open(lock_file, "a+") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                rc2 = cli._run_tests_in_aux("k", "$1", sdir, layout)
+                self.assertEqual(rc2, 1)
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
 
 if __name__ == "__main__":
     unittest.main()

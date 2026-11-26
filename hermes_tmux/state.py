@@ -54,6 +54,7 @@ NON_TERMINAL_DB_STATES = frozenset(
         "starting",
         "stalling",
         "finalizing",
+        "waiting_to_resume",
     }
 )
 
@@ -61,6 +62,8 @@ _EVENT_RE = re.compile(
     r"^(?P<ts>\d{2}:\d{2}:\d{2})\s+(?P<role>[A-Za-z_][A-Za-z0-9_]*)\s*\|(?P<text>.*)$"
 )
 _DURATION_RE = re.compile(r"duration=(?P<value>-?\d+(?:\.\d+)?)s")
+_RESULT_ERROR_RE = re.compile(r"^\S+\s+ERROR\b")
+_SESSION_HEADER_RE = re.compile(r"^session:\s*(?P<sid>\S+)")
 _SUMMARY_MARK = "summary: "
 _TOOL_ARROW = "-> "
 
@@ -132,6 +135,7 @@ def _empty_log() -> Dict[str, Any]:
         "has_final": False,
         "error_pending": False,
         "duration_s": None,
+        "session_id": None,
         "events": [],
     }
 
@@ -219,14 +223,20 @@ def parse_log(path: Path) -> Dict[str, Any]:
         return result
 
     events: List[Dict[str, str]] = []
+    session_id: Optional[str] = None
     for line in raw.splitlines():
         if not line.strip():
             continue
         event = _parse_event_line(line)
         if event is None:
+            if not events and session_id is None:
+                sm = _SESSION_HEADER_RE.match(line.strip())
+                if sm is not None:
+                    session_id = sm.group("sid")
             continue
         events.append(event)
 
+    result["session_id"] = session_id
     if not events:
         if len(_LOG_CACHE) >= _STAT_CACHE_MAX and key not in _LOG_CACHE:
             _LOG_CACHE.pop(next(iter(_LOG_CACHE)), None)
@@ -262,7 +272,7 @@ def parse_log(path: Path) -> Dict[str, Any]:
         elif role == "assistant":
             last_message = text or last_message
         elif role == "result":
-            if "ERROR" in text:
+            if _RESULT_ERROR_RE.match(text):
                 last_error = text
                 error_pending = True
             else:
@@ -321,17 +331,114 @@ def read_manifest(path: Path) -> Dict[str, Any]:
     return copy.deepcopy(data)
 
 
-def _manifest_has_live_task(manifest: Dict[str, Any]) -> bool:
+def _parse_ts_dt(value: Any) -> Optional[datetime]:
+    """Parse an epoch timestamp or ISO/datetime string into a local naive datetime."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(float(value))
+        except (ValueError, OverflowError, OSError):
+            return None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if re.match(r"^-?\d+(?:\.\d+)?$", text):
+        try:
+            return datetime.fromtimestamp(float(text))
+        except (ValueError, OverflowError, OSError):
+            return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    if "T" in text and " " not in text:
+        text = text.replace("T", " ", 1)
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            pass
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone().replace(tzinfo=None)
+    return dt
+
+
+def _oldest_db_dispatch(db_rows: Optional[Dict[str, Dict[str, Any]]]) -> Optional[datetime]:
+    if not db_rows:
+        return None
+    oldest: Optional[datetime] = None
+    for row in db_rows.values():
+        if not isinstance(row, dict):
+            continue
+        dt = _parse_ts_dt(row.get("dispatched_at"))
+        if dt is not None and (oldest is None or dt < oldest):
+            oldest = dt
+    return oldest
+
+
+def _is_db_pruned_dead(
+    manifest_started: Optional[str],
+    db_rows: Optional[Dict[str, Dict[str, Any]]],
+) -> bool:
+    """True when ``db_rows`` is non-empty and this manifest predates the oldest DB row."""
+    if not db_rows:
+        return False
+    started_dt = _parse_ts_dt(manifest_started)
+    oldest_dt = _oldest_db_dispatch(db_rows)
+    if started_dt is None or oldest_dt is None:
+        return False
+    return started_dt < oldest_dt
+
+
+def _manifest_has_live_task(
+    manifest: Dict[str, Any],
+    db_rows: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> bool:
     """True when any task in ``manifest`` may still be active.
 
     Keeps long-running delegations from being evicted out of ``load_manifests``
     when more than ``limit`` short-lived delegations start after them.
+    When ``db_rows`` is supplied, a delegation whose DB verdict is terminal (or
+    whose manifest was pruned from a non-empty DB) is not pinned as live.
     """
+    delegation_id = manifest.get("delegation_id")
+    did = delegation_id if isinstance(delegation_id, str) else ""
+    manifest_started = manifest.get("started")
+    started_str = manifest_started if isinstance(manifest_started, str) else None
+    pruned_dead = bool(db_rows) and _is_db_pruned_dead(started_str, db_rows)
+
     tasks = manifest.get("tasks")
     if isinstance(tasks, list) and tasks:
-        for task in tasks:
+        unit_count_base = max(len(tasks), 1)
+        for position, task in enumerate(tasks):
             if not isinstance(task, dict):
                 continue
+            if db_rows and did:
+                index_value = task.get("index")
+                try:
+                    index = int(index_value)
+                except (TypeError, ValueError):
+                    index = position
+                task_db_row = _db_row_for_task(db_rows, did, index)
+                if task_db_row is not None:
+                    unit_count = 1 if task_db_row is not db_rows.get(did) else unit_count_base
+                    task_st, _ = _db_task_verdict(task_db_row, index, unit_count)
+                    if task_st:
+                        if task_st.lower() not in NON_TERMINAL_DB_STATES:
+                            continue
+                        return True
+                    db_state = task_db_row.get("state")
+                    if isinstance(db_state, str) and db_state.strip():
+                        if db_state.strip().lower() not in NON_TERMINAL_DB_STATES:
+                            continue
+                        return True
+                elif pruned_dead:
+                    continue
             status = task.get("status")
             if status is None or (isinstance(status, str) and not status.strip()):
                 if not manifest.get("completed"):
@@ -340,11 +447,22 @@ def _manifest_has_live_task(manifest: Dict[str, Any]) -> bool:
             if isinstance(status, str) and status.strip().lower() in NON_TERMINAL_DB_STATES:
                 return True
         return False
+
+    if db_rows and did:
+        base_row = db_rows.get(did)
+        if base_row is not None:
+            db_state = base_row.get("state")
+            if isinstance(db_state, str) and db_state.strip():
+                return db_state.strip().lower() in NON_TERMINAL_DB_STATES
+        elif pruned_dead:
+            return False
     return not bool(manifest.get("completed"))
 
 
 def load_manifests(
-    home: Optional[Path] = None, limit: int = 40
+    home: Optional[Path] = None,
+    limit: int = 40,
+    db_rows: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Tuple[Path, Dict[str, Any]]]:
     """Load ``(manifest_path, manifest)`` pairs, active first then newest first."""
     root = live_root(home)
@@ -381,7 +499,7 @@ def load_manifests(
         return (started, did)
 
     found.sort(key=sort_key, reverse=True)
-    found.sort(key=lambda item: 0 if _manifest_has_live_task(item[1]) else 1)
+    found.sort(key=lambda item: 0 if _manifest_has_live_task(item[1], db_rows=db_rows) else 1)
     try:
         cap = int(limit)
     except (TypeError, ValueError):
@@ -558,6 +676,8 @@ class Worker:
     #: had reported by then are separate facts, and only the first is ours to
     #: state.
     last_message: Optional[str] = None
+    #: Child session id from ``manifest.json`` task or ``session:`` log header.
+    session_id: Optional[str] = None
 
 
 def _db_row_for_task(
@@ -659,6 +779,7 @@ def _resolve_state(
     *,
     task_db_status: Optional[str] = None,
     unit_task_count: int = 1,
+    db_pruned_dead: bool = False,
 ) -> str:
     """Resolve worker state: per-task DB verdict > batch DB verdict > manifest > running > unknown.
 
@@ -688,7 +809,12 @@ def _resolve_state(
                     return manifest_status.strip()
                 return db_state.strip()
     if isinstance(manifest_status, str) and manifest_status.strip():
-        return manifest_status.strip()
+        cleaned = manifest_status.strip()
+        if db_row is None and db_pruned_dead and cleaned.lower() in NON_TERMINAL_DB_STATES:
+            return "unknown"
+        return cleaned
+    if db_row is None and db_pruned_dead:
+        return "unknown"
     if log_exists and not log.get("has_final"):
         return "running"
     return "unknown"
@@ -781,8 +907,8 @@ def load_workers(
     """
     workers: List[Worker] = []
     try:
-        manifests = load_manifests(home, limit=limit)
         db_rows = db_delegations(home)
+        manifests = load_manifests(home, limit=limit, db_rows=db_rows)
         reviews = load_reviews(home)
 
         for manifest_path, manifest in manifests:
@@ -802,7 +928,9 @@ def load_workers(
         workers.sort(
             key=lambda worker: worker.delegation_started or "", reverse=True
         )
-        workers.sort(key=lambda worker: 0 if worker.state == "running" else 1)
+        workers.sort(
+            key=lambda worker: 0 if (worker.state or "").lower() in NON_TERMINAL_DB_STATES else 1
+        )
     except Exception:
         return workers
 
@@ -875,9 +1003,11 @@ def _workers_for_manifest(
                 log = parse_log(log_path)
 
         status = task.get("status")
+        pruned_dead = task_db_row is None and _is_db_pruned_dead(manifest_started, db_rows)
         state = _resolve_state(
             task_db_row, status, log_exists, log,
             task_db_status=task_db_status, unit_task_count=unit_count,
+            db_pruned_dead=pruned_dead,
         )
 
         exit_reason = task.get("exit_reason")
@@ -887,6 +1017,13 @@ def _workers_for_manifest(
         model = task.get("model")
         if not isinstance(model, str) or not model:
             model = manifest_model
+
+        raw_sid = task.get("session_id")
+        session_id = (
+            raw_sid.strip()
+            if isinstance(raw_sid, str) and raw_sid.strip()
+            else log.get("session_id")
+        )
 
         summary = log.get("summary")
         duration = log.get("duration_s")
@@ -920,6 +1057,7 @@ def _workers_for_manifest(
                 error_pending=bool(log.get("error_pending")),
                 last_call=log.get("last_call"),
                 last_message=log.get("last_message"),
+                session_id=session_id,
             )
         )
     return workers

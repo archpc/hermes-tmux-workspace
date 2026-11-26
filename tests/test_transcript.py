@@ -227,10 +227,25 @@ class TestFinal(unittest.TestCase):
     def test_final_line_shows_status_and_duration(self):
         fmt = Formatter(width=100)
         out = fmt.feed("09:02:14  final  | status=completed duration=134s summary: all good")
-        self.assertEqual(len(out), 2)
+        self.assertEqual(len(out), 3)
         self.assertEqual(out[0], "")
         self.assertIn("completed", out[1])
         self.assertIn("2m14s", out[1])
+        self.assertIn("summary: all good", out[2])
+
+    def test_final_summary_suppressed_when_assistant_repeated_it(self):
+        fmt = Formatter(width=100)
+        fmt.feed("09:02:10  assistant  | all good")
+        out = fmt.feed("09:02:14  final  | status=completed duration=134s summary: all good")
+        self.assertEqual(len(out), 2)
+
+    def test_end_line_shows_error_field(self):
+        fmt = Formatter(width=100, colour=True)
+        out = fmt.feed("09:02:14  final  | end status=failed exit_reason=error error: provider timeout")
+        self.assertEqual(len(out), 2)
+        self.assertIn("exit: error", visible(out[0]))
+        self.assertIn("error: provider timeout", visible(out[1]))
+        self.assertIn("\x1b[1;38;5;203m", out[1])
 
     def test_failed_final_line_is_a_failure(self):
         fmt = Formatter(width=100)
@@ -514,6 +529,38 @@ class TestRotation(unittest.TestCase):
                 proc.communicate()
         used = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime - before
         self.assertLess(used, 1.0, "follower burned %.2fs CPU in 2s" % used)
+
+    def test_run_tail_prints_session_export_pointer_from_header_and_manifest(self):
+        import io
+        import contextlib
+        import json as _json
+
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write(
+                "=== Hermes subagent live transcript ===\n"
+                "delegation: deleg_tail01   task: 0\n"
+                "session: sess_hdr_123\n"
+                "started: 2026-11-12 09:00:00\n"
+                "========================================\n"
+                "09:00:01  assistant  | hello\n"
+            )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            run_tail(self.path, follow=False)
+        out = visible(buf.getvalue())
+        self.assertIn("session: sess_hdr_123  (full record: hermes sessions export sess_hdr_123)", out)
+
+        # Now without session: in header, fall back to sibling manifest.json
+        with open(self.path, "w", encoding="utf-8") as handle:
+            handle.write("09:00:01  assistant  | hello\n")
+        manifest_path = os.path.join(self.dir, "manifest.json")
+        with open(manifest_path, "w", encoding="utf-8") as handle:
+            _json.dump({"tasks": [{"index": 0, "log": self.path, "session_id": "sess_man_456"}]}, handle)
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            run_tail(self.path, follow=False)
+        out2 = visible(buf2.getvalue())
+        self.assertIn("session: sess_man_456  (full record: hermes sessions export sess_man_456)", out2)
 
 
 if __name__ == "__main__":

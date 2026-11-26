@@ -34,7 +34,8 @@ RECENT_ROWS = 6
 MAX_CONTENT_WIDTH = 118
 
 _FAIL_STATES = ("failed", "fail", "error", "errored", "crashed", "interrupted",
-                "cancelled", "canceled", "timeout", "timed_out", "killed")
+                "cancelled", "canceled", "timeout", "timed_out", "killed",
+                "stalled", "unknown")
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
@@ -140,9 +141,16 @@ def _activity_at(worker: Any) -> Optional[datetime]:
     return max(candidates)
 
 
+_LIVE_STATES = ("running", "run", "active", "started", "finalizing",
+                "waiting_to_resume", "pending", "queued", "dispatched",
+                "in_progress", "starting")
+
+
 def _state_label(worker: Any, now: datetime) -> str:
     raw = _clean(getattr(worker, "state", "")).lower()
-    if raw in ("running", "run", "active", "started"):
+    if raw == "stalling":
+        return "stall"
+    if raw in _LIVE_STATES:
         activity = _activity_at(worker)
         if activity is not None:
             # A transcript only carries a time of day, joined to the manifest's
@@ -157,7 +165,7 @@ def _state_label(worker: Any, now: datetime) -> str:
         return "done"
     if raw in _FAIL_STATES:
         return "fail"
-    if raw in ("stall", "stalled", "stale"):
+    if raw in ("stall", "stale"):
         return "stall"
     if not raw:
         return "other"[:5]

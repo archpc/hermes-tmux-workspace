@@ -138,13 +138,19 @@ def coordinator_alive(key: str, home: Optional[Path] = None) -> bool:
 
 
 def atomic_write(path: Path, text: str) -> bool:
+    tmp: Optional[Path] = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(3).hex()}.tmp")
         tmp.write_text(text, encoding="utf-8")
         os.replace(tmp, path)
         return True
     except OSError:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         return False
 
 
@@ -371,7 +377,7 @@ def collect_paths(
     not opened in kqueue: they are immutable once settled, and opening 150+
     historical log files per process wastes descriptors.
     """
-    from .state import _manifest_has_live_task, hermes_home, live_root, read_manifest
+    from .state import _manifest_has_live_task, db_delegations, hermes_home, live_root, read_manifest
     base = hermes_home(home)
     root = live_root(home)
     dirs: List[Path] = []
@@ -407,12 +413,19 @@ def collect_paths(
         except OSError:
             all_children = []
         # Keep any live delegation dir even if >40 newer completed dirs exist,
-        # plus the 40 newest dirs by name.
-        all_children.sort(key=lambda p: p.name, reverse=True)
+        # plus the 40 newest dirs by mtime (with name tiebreaker).
+        def _child_sort_key(p: Path) -> Tuple[int, str]:
+            try:
+                return (p.stat().st_mtime_ns, p.name)
+            except OSError:
+                return (0, p.name)
+
+        all_children.sort(key=_child_sort_key, reverse=True)
+        db_rows = db_delegations(home)
         selected: List[Path] = []
         for child in all_children:
             mp = child / "manifest.json"
-            is_live = (not mp.is_file()) or _manifest_has_live_task(read_manifest(mp))
+            is_live = (not mp.is_file()) or _manifest_has_live_task(read_manifest(mp), db_rows=db_rows)
             if is_live or len(selected) < 40:
                 selected.append(child)
         completed_with_logs = 0
@@ -422,7 +435,7 @@ def collect_paths(
             is_live = True
             if mp.is_file():
                 manifests.append(mp)
-                is_live = _manifest_has_live_task(read_manifest(mp))
+                is_live = _manifest_has_live_task(read_manifest(mp), db_rows=db_rows)
             # Watch logs of all live delegations plus the 8 newest completed
             # delegations (matching RECENT_ROWS) so a late buffered flush after
             # completion still triggers an immediate coordinator pass, without
@@ -1055,7 +1068,7 @@ def run_watch(home: Optional[Path] = None, key: Optional[str] = None) -> int:
     layout = read_layout(key, home)
     session_label = layout.get("session_name") or tmuxio.current_session_name() or ""
 
-    from .state import db_delegations, hermes_home, live_root
+    from .state import NON_TERMINAL_DB_STATES, db_delegations, hermes_home, live_root
     base = hermes_home(home)
     watcher = WatchSet()
     last_pass_mono = 0.0
@@ -1091,49 +1104,6 @@ def run_watch(home: Optional[Path] = None, key: Optional[str] = None) -> int:
             # A timer wake reuses the loaded records: it exists to notice which
             # tab is in view and to retire finished tabs, not to re-read state.
             layout = reconcile_tabs(key, workers, home)
-            # Keep permanent `hx:mail` and (when enabled) `hx:testbench` alive across crashes without stealing focus.
-            # Re-verify server ownership before mutating layout/windows so a coordinator racing
-            # `kill-server` + server restart never creates windows on the new server or rewrites old layout.json.
-            mail_wid = ((layout.get("aux") or {}).get("mail")) or ""
-            mail_sid = layout.get("session_id") or ""
-            if mail_sid and (
-                not mail_wid
-                or not tmuxio.window_exists(mail_wid)
-                or not any(p["ours"] for p in tmuxio.list_panes(mail_wid))
-            ):
-                live_srv = tmuxio.server_pid()
-                if owner_pid and live_srv != owner_pid:
-                    return 0
-                if not tmuxio.session_alive(mail_sid):
-                    return 0
-                from . import cli as cli_mod
-                restored_wid, _ = cli_mod.ensure_aux_window(
-                    key, mail_sid, "mail", focus=False,
-                    after_window=layout.get("workers_window"), home=home,
-                    owner_pid=owner_pid,
-                )
-                if restored_wid:
-                    layout.setdefault("aux", {})["mail"] = restored_wid
-                    mail_wid = restored_wid
-            from . import cli as cli_mod_tb
-            tb_wid = ((layout.get("aux") or {}).get("testbench")) or ""
-            if mail_sid and cli_mod_tb.testbench_tab_enabled() and (
-                not tb_wid
-                or not tmuxio.window_exists(tb_wid)
-                or not any(p["ours"] for p in tmuxio.list_panes(tb_wid))
-            ):
-                live_srv = tmuxio.server_pid()
-                if owner_pid and live_srv != owner_pid:
-                    return 0
-                if not tmuxio.session_alive(mail_sid):
-                    return 0
-                restored_tb, _ = cli_mod_tb.ensure_aux_window(
-                    key, mail_sid, "testbench", focus=False,
-                    after_window=mail_wid or layout.get("workers_window"), home=home,
-                    owner_pid=owner_pid,
-                )
-                if restored_tb:
-                    layout.setdefault("aux", {})["testbench"] = restored_tb
             render_and_publish(key, home, session_label, preloaded=(workers, note, layout))
             window_id = layout.get("workers_window")
             # Decorating is a write to someone else's window if that id names a
@@ -1149,7 +1119,10 @@ def run_watch(home: Optional[Path] = None, key: Optional[str] = None) -> int:
                 watcher.clear_fired()
                 pending = any("settled" in tab for tab in (layout.get("tabs") or {}).values()
                               if isinstance(tab, dict))
-                running = any(getattr(w, "state", "") == "running" for w in workers)
+                running = any(
+                    (getattr(w, "state", "") or "").lower() in NON_TERMINAL_DB_STATES
+                    for w in workers
+                )
                 fired = watcher.wait(_TICK_S if (pending or running) else _SESSION_CHECK_S)
                 if fired:
                     rem = _MIN_RENDER_INTERVAL_S - (time.monotonic() - last_pass_mono)
@@ -1189,7 +1162,8 @@ def run_watch(home: Optional[Path] = None, key: Optional[str] = None) -> int:
                             live_pid = tmuxio.server_pid()
                             if owner_pid and live_pid and live_pid != owner_pid:
                                 return 0
-                            if not tmuxio.session_alive(layout.get("session_id") or ""):
+                            sid = layout.get("session_id") or ""
+                            if not sid or not tmuxio.session_alive(sid):
                                 return 0
                         continue
                     reload_state = True
@@ -1202,7 +1176,8 @@ def run_watch(home: Optional[Path] = None, key: Optional[str] = None) -> int:
                 live_pid = tmuxio.server_pid()
                 if owner_pid and live_pid and live_pid != owner_pid:
                     return 0          # a different server now answers this socket
-                if not tmuxio.session_alive(layout.get("session_id") or ""):
+                sid = layout.get("session_id") or ""
+                if not sid or not tmuxio.session_alive(sid):
                     return 0          # the session this coordinator serves is gone
                 if reload_state:
                     last_reload_mono = time.monotonic()

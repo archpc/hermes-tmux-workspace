@@ -681,6 +681,75 @@ class TestReviews(FixtureMixin):
         self.assertEqual(worker.role, "executor")
         self.assertEqual(worker.review, {})
 
+    def test_error_pending_ignores_ok_result_containing_error_word(self):
+        log = self.write_task(
+            "deleg_ok_errword", 0, events=[
+                event_line("09:00:01", "tool", "-> terminal(grep ERROR log)"),
+                event_line("09:00:02", "result", 'terminal ok 0.1s: {"output": "ERROR: none"}'),
+            ]
+        )
+        parsed = parse_log(log)
+        self.assertFalse(parsed["error_pending"])
+        self.assertIsNone(parsed["last_error"])
+
+        log2 = self.write_task(
+            "deleg_real_err", 0, events=[
+                event_line("09:00:01", "tool", "-> terminal(false)"),
+                event_line("09:00:02", "result", 'terminal ERROR 0.1s: {"exit_code": 1}'),
+            ]
+        )
+        parsed2 = parse_log(log2)
+        self.assertTrue(parsed2["error_pending"])
+        self.assertIn("ERROR", parsed2["last_error"])
+
+    def test_db_pruned_dead_manifest_becomes_unknown_not_running(self):
+        from datetime import datetime
+        # Old manifest with status="running", no DB row, and newer rows in state.db
+        old_log = self.write_task("deleg_pruned01", 0, started="2026-11-10 08:00:00", events=[
+            event_line("08:00:01", "tool", "-> terminal(ls)"),
+        ])
+        self.write_manifest(
+            "deleg_pruned01",
+            "2026-11-10 08:00:00",
+            [self.task_entry(0, "stale pruned task", old_log, "running")],
+        )
+        newer_ts = datetime(2026, 11, 12, 9, 0, 0).timestamp()
+        self.write_db([
+            {"delegation_id": "deleg_newer01", "state": "completed", "dispatched_at": newer_ts},
+        ])
+        workers = {w.key: w for w in load_workers(self.home)}
+        self.assertEqual(workers["deleg_pruned01#0"].state, "unknown")
+
+    def test_corrupt_state_db_returns_empty_without_crashing(self):
+        (self.home / "state.db").write_bytes(b"not a sqlite database at all")
+        self.assertEqual(db_delegations(self.home), {})
+        _path, _manifest, _l0, _l1 = self.two_task_delegation()
+        workers = load_workers(self.home)
+        self.assertEqual(len(workers), 2)
+
+    def test_session_id_exposed_from_manifest_or_log_header(self):
+        log_hdr = self.home / "cache" / "delegation" / "live" / "deleg_sid01" / "task-0.log"
+        log_hdr.parent.mkdir(parents=True, exist_ok=True)
+        log_hdr.write_text(
+            "=== Hermes subagent live transcript ===\n"
+            "delegation: deleg_sid01   task: 0\n"
+            "session: sess_from_header\n"
+            "started: 2026-11-12 09:00:00\n"
+            "========================================\n"
+            "09:00:01 tool     | -> terminal(ls)\n",
+            encoding="utf-8",
+        )
+        t0 = self.task_entry(0, "from header", log_hdr, "running")
+        t1_log = self.write_task("deleg_sid01", 1, started="2026-11-12 09:00:00", events=[
+            event_line("09:00:01", "tool", "-> terminal(pwd)"),
+        ])
+        t1 = self.task_entry(1, "from manifest", t1_log, "running")
+        t1["session_id"] = "sess_from_manifest"
+        self.write_manifest("deleg_sid01", "2026-11-12 09:00:00", [t0, t1])
+        workers = {w.key: w for w in load_workers(self.home)}
+        self.assertEqual(workers["deleg_sid01#0"].session_id, "sess_from_header")
+        self.assertEqual(workers["deleg_sid01#1"].session_id, "sess_from_manifest")
+
 
 if __name__ == "__main__":
     unittest.main()

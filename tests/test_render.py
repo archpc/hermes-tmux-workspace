@@ -485,7 +485,17 @@ class TestStateLabel(unittest.TestCase):
             self.assertEqual(self.label(state=state, last_event=None, started=None), "fail", state)
 
     def test_explicit_stalled_state(self):
-        self.assertEqual(self.label(state="stalled", started=None, last_event=None), "stall")
+        self.assertEqual(self.label(state="stalled", started=None, last_event=None), "fail")
+        self.assertEqual(self.label(state="unknown", started=None, last_event=None), "fail")
+        self.assertEqual(self.label(state="stalling", started=None, last_event=None), "stall")
+
+    def test_non_terminal_live_states(self):
+        recent = stamp(NOW - timedelta(seconds=30))
+        old = stamp(NOW - timedelta(seconds=STALL_AFTER_S + 30))
+        for state in ("finalizing", "waiting_to_resume", "pending", "queued",
+                      "dispatched", "in_progress", "starting"):
+            self.assertEqual(self.label(state=state, started=None, last_event=recent), "run", state)
+            self.assertEqual(self.label(state=state, started=None, last_event=old), "stall", state)
 
     def test_missing_state_is_unknown(self):
         self.assertEqual(self.label(state=""), "other")

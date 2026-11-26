@@ -41,7 +41,7 @@ _PAYLOAD_PREFIX = re.compile(r'^\{"[A-Za-z_]+":\s*"?')
 _FINAL_KV = re.compile(r"(\w+)=(\S+)")
 _HEADER_RE = re.compile(
     r"^(=+( Hermes subagent live transcript =+)?|delegation: .*|goal: .*|started: .*"
-    r"|\(append-only; .*)\s*$")
+    r"|session: .*|\(append-only; .*)\s*$")
 _POLL_S = 1.0
 _PANE_CHECK_S = 20.0
 #: Columns left free at the end of a fitted line. A pane is often created a
@@ -127,6 +127,8 @@ class Formatter:
         self._goal_shown = False
         self._final_status = ""
         self._seen_event = False
+        self._saw_assistant = False
+        self._last_assistant = ""
 
     # -- public -------------------------------------------------------------
 
@@ -221,6 +223,8 @@ class Formatter:
         if role == "start":
             return [] if self._goal_shown else [self._line(ts, "TASK  ", text, "goal", BOLD), ""]
         if role == "assistant":
+            self._saw_assistant = True
+            self._last_assistant = text
             return ["", self._line(ts, "", text, "assistant"), ""]
         if role == "think":
             return [self._line(ts, "", text, "think", DIM, ITALIC)]
@@ -271,11 +275,16 @@ class Formatter:
         status = fields.get("status", "")
         if text.startswith("end "):
             reason = fields.get("exit_reason", "")
+            err_match = re.search(r"(?:^|\s)error:\s*(.+)$", text)
+            err_msg = err_match.group(1).strip() if err_match else ""
+            out: List[str] = []
             # The closing line repeats the status; only an exit reason that
             # differs from it (interrupted, max_iterations) is news.
-            if not reason or reason == status:
-                return []
-            return [s(ts + "  ", DIM) + s("exit: %s" % reason, BOLD, Style.fg(214))]
+            if reason and reason != status:
+                out.append(s(ts + "  ", DIM) + s("exit: %s" % reason, BOLD, Style.fg(214)))
+            if err_msg:
+                out.append(s(ts + "  ", DIM) + s("error: %s" % err_msg, BOLD, Style.fg(203)))
+            return out
         self._final_status = status
         ok = status in ("completed", "done", "success")
         kind = "done" if ok else "fail"
@@ -287,7 +296,12 @@ class Formatter:
         head = "%s %s" % (labels.glyph(kind, self.ascii), status or "finished")
         if dur:
             head += " in %s" % dur
-        return ["", s(ts + "  ", DIM) + s(head, BOLD, Style.fg(114 if ok else 203))]
+        out = ["", s(ts + "  ", DIM) + s(head, BOLD, Style.fg(114 if ok else 203))]
+        if "summary:" in text:
+            summary_text = text.split("summary:", 1)[1].strip()
+            if summary_text and (not self._saw_assistant or summary_text != self._last_assistant):
+                out.append(self._line("", "summary: ", summary_text, "assistant", marker_codes=[DIM]))
+        return out
 
 
 # --------------------------------------------------------------------------- follow
@@ -336,6 +350,49 @@ def _emit(lines: List[str]) -> bool:
         return False              # the pane is gone
 
 
+def _discover_session_id(path: str) -> Optional[str]:
+    """Read ``session: <sid>`` from the transcript header or sibling ``manifest.json``."""
+    p = Path(path)
+    try:
+        with open(p, "r", encoding="utf-8", errors="replace") as handle:
+            for _ in range(20):
+                line = handle.readline()
+                if not line:
+                    break
+                if _EVENT_RE.match(line.rstrip("\r\n")):
+                    break
+                stripped = line.strip()
+                if stripped.startswith("session:"):
+                    sid = stripped.split(":", 1)[1].strip()
+                    if sid:
+                        return sid
+    except OSError:
+        pass
+    manifest_path = p.parent / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            import json
+            data = json.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+            tasks = data.get("tasks") if isinstance(data, dict) else None
+            if isinstance(tasks, list):
+                idx_match = re.match(r"^task-(\d+)\.log$", p.name)
+                target_idx = int(idx_match.group(1)) if idx_match else None
+                for pos, task in enumerate(tasks):
+                    if not isinstance(task, dict):
+                        continue
+                    t_log = task.get("log")
+                    t_idx = task.get("index", pos)
+                    if (isinstance(t_log, str) and Path(t_log).name == p.name) or (
+                        target_idx is not None and t_idx == target_idx
+                    ):
+                        sid = task.get("session_id")
+                        if isinstance(sid, str) and sid.strip():
+                            return sid.strip()
+        except (OSError, ValueError, TypeError):
+            pass
+    return None
+
+
 def run_tail(path: str, follow: bool = True) -> int:
     """Print the transcript at ``path`` readably and keep following it."""
     colour = colour_enabled()
@@ -349,7 +406,15 @@ def run_tail(path: str, follow: bool = True) -> int:
     if colour and follow:
         sys.stdout.write("\033[?25l")
         restore = quiet_tty()
-    if not _emit([style("transcript: %s" % labels.defuse(path), DIM), ""]):
+    header_lines = [style("transcript: %s" % labels.defuse(path), DIM)]
+    sid = _discover_session_id(path)
+    if sid:
+        safe_sid = labels.defuse(sid)
+        header_lines.append(
+            style("session: %s  (full record: hermes sessions export %s)" % (safe_sid, safe_sid), DIM)
+        )
+    header_lines.append("")
+    if not _emit(header_lines):
         return 0
 
     pane_id = os.environ.get("TMUX_PANE", "")

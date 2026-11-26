@@ -151,10 +151,10 @@ class PermanentTestBenchTabTests(unittest.TestCase):
             time.sleep(0.06)
         self.fail("testbench TUI did not render TESTBENCH header in %s: %r" % (tb_wid, captured[:400]))
 
-    def test_permanent_testbench_tab_lifecycle_coexistence_with_mail_and_teardown(self):
+    def test_testbench_tab_on_demand_lifecycle_no_auto_open_no_respawn_and_teardown(self):
         self._seed_running_worker("deleg_tb000001", "Verify adapter parser")
 
-        # 1. `hermes-tmux up` creates `agents`, `hx:mail`, AND `hx:testbench` detached without focus steal
+        # 1. `hermes-tmux up` creates `agents` without auto-opening `hx:mail` or `hx:testbench`
         r_up = self._cli("up")
         self.assertEqual(r_up.returncode, 0, r_up.stdout + r_up.stderr)
         self.assertEqual(self._active_window_id(), self.user_win, "up stole focus from user window!")
@@ -168,20 +168,24 @@ class PermanentTestBenchTabTests(unittest.TestCase):
             time.sleep(0.1)
 
         by_name = {w["name"]: w for w in wins}
-        for expected in ("hermes", "shell", "agents", "hx:mail", "hx:testbench"):
+        for expected in ("hermes", "shell", "agents"):
             self.assertIn(expected, by_name, wins)
+        self.assertNotIn("hx:mail", by_name, "up must NOT auto-open hx:mail")
+        self.assertNotIn("hx:testbench", by_name, "up must NOT auto-open hx:testbench")
         worker_wins = [w for w in wins if "Verify adapter" in w["name"]]
         self.assertEqual(len(worker_wins), 1, wins)
-
-        # Window order: user tabs preserved, then agents < hx:mail < hx:testbench < dynamic worker tab
         self.assertEqual(by_name["hermes"]["index"], int(self.user_idx))
         self.assertEqual(by_name["shell"]["index"], int(self.shell_idx))
-        self.assertLess(by_name["agents"]["index"], by_name["hx:mail"]["index"])
-        self.assertLess(by_name["hx:mail"]["index"], by_name["hx:testbench"]["index"])
-        self.assertLess(by_name["hx:testbench"]["index"], worker_wins[0]["index"])
         self.assertEqual(self._active_window_id(), self.user_win)
 
+        # 2. Explicit `hermes-tmux testbench` opens and focuses `hx:testbench` on demand
+        r_tb_open = self._cli("testbench")
+        self.assertEqual(r_tb_open.returncode, 0, r_tb_open.stdout + r_tb_open.stderr)
+        self.assertIn("opened hx:testbench", r_tb_open.stdout)
+        by_name = {w["name"]: w for w in self._windows()}
+        self.assertIn("hx:testbench", by_name)
         tb_wid = by_name["hx:testbench"]["id"]
+        self.assertEqual(self._active_window_id(), tb_wid)
         self._wait_testbench_rendered(tb_wid)
         tb_pid = self._pane_pid_of(tb_wid)
 
@@ -189,7 +193,10 @@ class PermanentTestBenchTabTests(unittest.TestCase):
         if (self.tb_home / "runs").is_dir():
             self.assertEqual(list((self.tb_home / "runs").iterdir()), [])
 
-        # 2. Repeated `up` calls are idempotent: single `hx:testbench`, same PID, no focus steal
+        self._tmux("select-window", "-t", self.user_win)
+        self.assertEqual(self._active_window_id(), self.user_win)
+
+        # 3. Repeated `up` calls are idempotent: single `hx:testbench`, same PID, no focus steal
         for _ in range(2):
             r_up2 = self._cli("up")
             self.assertEqual(r_up2.returncode, 0)
@@ -197,7 +204,7 @@ class PermanentTestBenchTabTests(unittest.TestCase):
             self.assertEqual(self._pane_pid_of(tb_wid), tb_pid, "repeated up restarted testbench TUI!")
             self.assertEqual(self._active_window_id(), self.user_win)
 
-        # 3. `hermes-tmux testbench` focuses `hx:testbench` explicitly without restarting TUI
+        # 4. Repeated `hermes-tmux testbench` focuses `hx:testbench` explicitly without restarting TUI
         r_tb = self._cli("testbench")
         self.assertEqual(r_tb.returncode, 0)
         self.assertIn("focused hx:testbench", r_tb.stdout)
@@ -206,27 +213,33 @@ class PermanentTestBenchTabTests(unittest.TestCase):
         self._tmux("select-window", "-t", self.user_win)
         self.assertEqual(self._active_window_id(), self.user_win)
 
-        # 4. `close` refuses `hx:testbench` (permanent aux, not a worker tab)
+        # 5. `close` refuses `hx:testbench` (aux, not a worker tab)
         r_close_tb = self._cli("close", tb_wid)
         self.assertNotEqual(r_close_tb.returncode, 0)
         self.assertIn("not a worker tab", r_close_tb.stdout)
 
-        # 5. Crash recovery: kill TUI process -> background coordinator or `up` restores `hx:testbench` detached!
+        # 6. Killing TUI process does NOT auto-respawn via coordinator or `up`; explicit `hermes-tmux testbench` reopens it
         os.kill(tb_pid, signal.SIGKILL)
         deadline = time.time() + 5.0
         while time.time() < deadline:
             if "hx:testbench" not in [w["name"] for w in self._windows()]:
                 break
             time.sleep(0.05)
-        r_restore = self._cli("up")
-        self.assertEqual(r_restore.returncode, 0, r_restore.stdout + r_restore.stderr)
-        self.assertEqual(self._active_window_id(), self.user_win, "restoring hx:testbench stole focus!")
+        time.sleep(1.5)
+        self.assertNotIn("hx:testbench", [w["name"] for w in self._windows()], "coordinator must NOT respawn hx:testbench")
+        r_up3 = self._cli("up")
+        self.assertEqual(r_up3.returncode, 0, r_up3.stdout + r_up3.stderr)
+        self.assertNotIn("hx:testbench", [w["name"] for w in self._windows()], "up must NOT respawn hx:testbench")
+
+        r_reopen = self._cli("testbench")
+        self.assertEqual(r_reopen.returncode, 0, r_reopen.stdout + r_reopen.stderr)
         restored_wins = {w["name"]: w for w in self._windows()}
         self.assertIn("hx:testbench", restored_wins)
         restored_wid = restored_wins["hx:testbench"]["id"]
         self._wait_testbench_rendered(restored_wid)
+        self._tmux("select-window", "-t", self.user_win)
 
-        # 6. Foreign user split inside `hx:testbench` survives crash + rebuild AND `down`
+        # 7. Foreign user split inside `hx:testbench` survives crash + explicit rebuild AND `down`
         foreign_pane = self._tmux(
             "split-window", "-d", "-P", "-F", "#{pane_id}", "-t", restored_wid, "sleep 300"
         ).stdout.strip()
@@ -235,12 +248,12 @@ class PermanentTestBenchTabTests(unittest.TestCase):
             if pid_id != foreign_pane:
                 os.kill(int(pid_num), signal.SIGKILL)
         time.sleep(0.25)
-        self.assertEqual(self._cli("up").returncode, 0)
+        self.assertEqual(self._cli("testbench").returncode, 0)
         panes_after = self._tmux("list-panes", "-t", restored_wid, "-F", "#{pane_id}").stdout.splitlines()
         self.assertIn(foreign_pane, panes_after)
         self._tmux("kill-pane", "-t", foreign_pane)
 
-        # 7. Safe teardown via `hermes-tmux down` removes `agents`, `hx:mail`, `hx:testbench` and leaves user windows
+        # 8. Safe teardown via `hermes-tmux down` removes `agents` and `hx:testbench` and leaves user windows
         r_down = self._cli("down")
         self.assertEqual(r_down.returncode, 0, r_down.stdout + r_down.stderr)
         remaining = {w["name"]: w for w in self._windows()}
@@ -248,15 +261,15 @@ class PermanentTestBenchTabTests(unittest.TestCase):
         self.assertEqual(remaining["hermes"]["index"], int(self.user_idx))
         self.assertEqual(remaining["shell"]["index"], int(self.shell_idx))
 
-    def test_optional_opt_out_skips_auto_creation_while_explicit_command_still_works(self):
+    def test_explicit_testbench_command_works_even_with_opt_out_env(self):
         r_up = self._cli("up", extra_env={"HERMES_TMUX_TESTBENCH": "0"})
         self.assertEqual(r_up.returncode, 0, r_up.stdout + r_up.stderr)
         names = [w["name"] for w in self._windows()]
         self.assertIn("agents", names)
-        self.assertIn("hx:mail", names)
+        self.assertNotIn("hx:mail", names)
         self.assertNotIn("hx:testbench", names)
 
-        # Explicit `hermes-tmux testbench` still opens and focuses `hx:testbench` on demand!
+        # Explicit `hermes-tmux testbench` opens and focuses `hx:testbench` on demand!
         r_tb = self._cli("testbench", extra_env={"HERMES_TMUX_TESTBENCH": "0"})
         self.assertEqual(r_tb.returncode, 0, r_tb.stdout + r_tb.stderr)
         self.assertIn("hx:testbench", [w["name"] for w in self._windows()])

@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,8 +22,7 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import closemark, gate, tmuxio, watch
-from .env import pane_env, python as _env_python, repo_root as _env_repo_root
+from . import closemark, env as _env, gate, tmuxio, watch
 
 WORKERS_WINDOW = watch.OVERVIEW_WINDOW
 AUX_ROLES = ("logs", "tests", "debug", "rea", "mail", "testbench")
@@ -37,11 +37,11 @@ def testbench_tab_enabled() -> bool:
 # --------------------------------------------------------------------------- helpers
 
 def _repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent
+    return _env.repo_root()
 
 
 def _python() -> str:
-    return os.environ.get("HX_PYTHON") or sys.executable or "python3"
+    return _env.python()
 
 
 def _self_command(*args: str) -> str:
@@ -52,7 +52,7 @@ def _self_command(*args: str) -> str:
     so an inherited HERMES_HOME would silently point at the wrong profile.
     """
     root = _repo_root()
-    env = pane_env()
+    env = _pane_env()
     prefix = " ".join("%s=%s" % (k, shlex.quote(v)) for k, v in env.items())
     return "cd %s && exec env %s %s -m hermes_tmux %s" % (
         shlex.quote(str(root)), prefix,
@@ -61,8 +61,7 @@ def _self_command(*args: str) -> str:
 
 def _pane_env() -> Dict[str, str]:
     """Environment every pane we create must carry (see hermes_tmux.env)."""
-    from .env import pane_env
-    return pane_env()
+    return _env.pane_env()
 
 
 def _ensure_state_dir(key: str) -> Path:
@@ -81,8 +80,9 @@ def _lock_holder(key: str) -> Optional[int]:
     path = watch.lock_path(key)
     if not path.exists():
         return None
+    lsof_bin = shutil.which("lsof") or ("/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else "lsof")
     try:
-        proc = subprocess.run(["lsof", "-t", str(path)], capture_output=True,
+        proc = subprocess.run([lsof_bin, "-t", str(path)], capture_output=True,
                               text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -239,8 +239,27 @@ def _anchor(layout: Dict) -> Tuple[str, str]:
     return session_id, (tmuxio.format_of(session_id, "#{session_name}") if session_id else "")
 
 
+def _prune_dead_sessions(current_key: str) -> None:
+    """Remove sibling session dirs from dead tmux servers whose lock is unheld."""
+    digest = tmuxio.session_key(session_id="x").split("-", 1)[0]
+    sessions_dir = watch.state_root() / "sessions"
+    try:
+        entries = list(sessions_dir.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.is_dir() or entry.name == current_key:
+            continue
+        if entry.name.split("-", 1)[0] == digest:
+            continue
+        if _lock_held(entry.name):
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+
+
 def _up() -> int:
     key = tmuxio.session_key()
+    _prune_dead_sessions(key)
     _ensure_state_dir(key)
     layout = watch.read_layout(key)
     session_id, session_name = _anchor(layout)
@@ -295,7 +314,7 @@ def _up() -> int:
         # construction: if the loop is not running there, restart it in place.
         if panes and panes[0]["ours"]:
             overview = panes[0]["pane_id"]
-            tmuxio.respawn(overview, follow_cmd)
+            tmuxio.respawn(overview, follow_cmd, env=_pane_env())
 
     if not overview:
         # The overview was lost. Build a replacement; never repurpose a pane that
@@ -327,17 +346,6 @@ def _up() -> int:
         current["ascii"] = labels.ascii_only()
         return current
     layout = watch.update_layout(key, _apply)
-    mail_wid, _mail_state = ensure_aux_window(
-        key, session_id, "mail", focus=False, after_window=window_id
-    )
-    if not mail_wid:
-        print("hermes-tmux: warning: could not create hx:mail")
-    if testbench_tab_enabled():
-        tb_wid, _tb_state = ensure_aux_window(
-            key, session_id, "testbench", focus=False, after_window=mail_wid or window_id
-        )
-        if not tb_wid:
-            print("hermes-tmux: warning: could not create hx:testbench")
     _start_watcher(key)
     watch.render_and_publish(key, session_label=session_name)
     print("hermes-tmux: workspace ready  (%s)" % window_id)
@@ -350,6 +358,11 @@ def cmd_down(args) -> int:
     if not tmuxio.in_tmux():
         print("hermes-tmux: not inside tmux.")
         return 0
+    with _server_lock():
+        return _down()
+
+
+def _down() -> int:
     key = tmuxio.session_key()
     layout = watch.read_layout(key)
     # Stop the coordinator first. Closing panes while it is alive lets it
@@ -410,9 +423,7 @@ def cmd_down(args) -> int:
         # The click binding is per server. It goes only when no workspace or
         # owned worker window remains anywhere on this server (including other
         # HERMES_HOME profiles and tabs opened without `up`).
-        with _server_lock():
-            if not _any_workspace_on_server(exclude_key=key):
-                closemark.restore()
+        closemark.restore()
     closed_windows = sum(1 for window_id in before_windows
                          if not tmuxio.window_exists(window_id))
     print("hermes-tmux: closed %d pane(s) and %d window(s)"
@@ -435,7 +446,7 @@ def cmd_status(args) -> int:
             rows.append({k: getattr(w, k, None) for k in (
                 "delegation_id", "task_index", "key", "role", "model", "state",
                 "exit_reason", "phase", "tool_count", "last_tool", "last_error",
-                "started", "duration_s", "review")})
+                "started", "duration_s", "session_id", "review")})
         print(json.dumps({"enabled": gate.enabled(),
                           "live_root": str(live_root()),
                           "workers": rows}, indent=2))
@@ -635,7 +646,7 @@ def ensure_aux_window(
         ours = [pane for pane in panes if pane["ours"]]
         if run and ours:
             _cwd, run_cmd = _aux_command(role, shell, run=True, receipt=receipt)
-            if not tmuxio.respawn(ours[0]["pane_id"], run_cmd):
+            if not tmuxio.respawn(ours[0]["pane_id"], run_cmd, env=p_env):
                 return None, "failed"
             status = "running"
         elif not ours:
@@ -1253,7 +1264,6 @@ def cmd_review(args) -> int:
         out = ""
         used_model = reviewer or None
 
-    data = _load_review_file()
     entry = {
         "id": "rev_%s" % os.urandom(4).hex(),
         #: the delegation this review is ABOUT (the executed work)
@@ -1268,8 +1278,17 @@ def cmd_review(args) -> int:
         "report": report,
         "at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
-    data.setdefault("reviews", []).append(entry)
-    if not _save_review_file(data):
+    lock_path = _reviews_file().parent / "reviews.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+") as rlock:
+        fcntl.flock(rlock.fileno(), fcntl.LOCK_EX)
+        try:
+            data = _load_review_file()
+            data.setdefault("reviews", []).append(entry)
+            saved = _save_review_file(data)
+        finally:
+            fcntl.flock(rlock.fileno(), fcntl.LOCK_UN)
+    if not saved:
         print("hermes-tmux review: could not write registry")
         return 1
     print("hermes-tmux review: %s %s (%s)%s" % (

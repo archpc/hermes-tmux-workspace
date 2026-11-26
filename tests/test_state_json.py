@@ -104,6 +104,13 @@ class TaskJsonTest(unittest.TestCase):
         workers = state.load_workers(self.home)
         self.assertEqual(workers[0].state, "error")
 
+    def test_waiting_to_resume_is_non_terminal_and_sorted_live(self):
+        log = self._write_log(0, "09:00:01 tool      | -> terminal(ls)\n")
+        self._manifest([{"index": 0, "goal": "g", "status": "running"}])
+        self._db("waiting_to_resume", task_json=json.dumps({"task_transcripts": {"0": str(log)}}))
+        workers = state.load_workers(self.home)
+        self.assertEqual(workers[0].state, "running")
+
     def test_garbage_task_json_is_tolerated(self):
         self._manifest([{"index": 0, "goal": "g", "status": "running"}])
         (self.live / "task-0.log").write_text(

@@ -98,6 +98,16 @@ def _remove_socket_if_dead(name: str, wait: float = 3.0) -> None:
         pass
 
 
+_CREATED_TMUX_TMPDIR: Optional[str] = None
+
+
+def setUpModule() -> None:
+    global _CREATED_TMUX_TMPDIR
+    if not os.environ.get("TMUX_TMPDIR"):
+        _CREATED_TMUX_TMPDIR = tempfile.mkdtemp(prefix="hxt_", dir="/tmp")
+        os.environ["TMUX_TMPDIR"] = _CREATED_TMUX_TMPDIR
+
+
 def tearDownModule() -> None:
     """Kill only this module's private server and remove its temp homes."""
     if TMUX:
@@ -106,6 +116,8 @@ def tearDownModule() -> None:
         _remove_socket_if_dead(SOCKET)
     for home in _HOMES:
         shutil.rmtree(home, ignore_errors=True)
+    if _CREATED_TMUX_TMPDIR:
+        shutil.rmtree(_CREATED_TMUX_TMPDIR, ignore_errors=True)
 
 
 def wait_for(predicate: Callable[[], bool], timeout: float = 12.0,
@@ -473,7 +485,7 @@ class TabsTest(unittest.TestCase):
         with Sandbox() as box:
             win = self._up(box)
             ours = [w for w in box.windows() if w["ours"]]
-            self.assertEqual([w["name"] for w in ours], ["agents", "hx:mail", "hx:testbench"],
+            self.assertEqual([w["name"] for w in ours], ["agents"],
                              "up owns unexpected static windows: %r"
                              % [w["name"] for w in ours])
             panes = box.panes_of(win["id"])

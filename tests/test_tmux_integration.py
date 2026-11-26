@@ -787,11 +787,8 @@ class IntegrationTest(unittest.TestCase):
                     for tab in (layout.get("tabs") or {}).values():
                         self.assertEqual(len(box.panes_of(tab["window"])), 1,
                                          "a worker tab holds more than one pane")
-                    # One window per running worker, plus the configured permanent workspace windows.
-                    from hermes_tmux import cli as _cli
-                    static_tabs = [AGENTS, "hx:mail"] + (
-                        ["hx:testbench"] if _cli.testbench_tab_enabled() else []
-                    )
+                    # One window per running worker, plus the `agents` overview window.
+                    static_tabs = [AGENTS]
                     expected_owned = count + len(static_tabs)
                     self.assertEqual(len(box.own_windows()), expected_owned,
                                      "%d workers must own %d windows, got %r"

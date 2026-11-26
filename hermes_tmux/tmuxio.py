@@ -504,11 +504,15 @@ def close_window(window_id: str) -> Tuple[bool, str]:
     return rc == 0, out
 
 
-def respawn(pane_id: str, command: str) -> bool:
+def respawn(pane_id: str, command: str, env: Optional[Dict[str, str]] = None) -> bool:
     """Replace the foreground process of a pane we own."""
     if not owns_pane(pane_id):
         return False
-    rc, _ = run("respawn-pane", "-k", "-t", pane_id, command)
+    args = ["respawn-pane", "-k", "-t", pane_id]
+    for key, value in (env or {}).items():
+        args.extend(["-e", "%s=%s" % (key, value)])
+    args.append(command)
+    rc, _ = run(*args)
     return rc == 0
 
 
