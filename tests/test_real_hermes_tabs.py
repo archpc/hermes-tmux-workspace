@@ -162,9 +162,19 @@ class RealHermesTabsTest(unittest.TestCase):
                 for index in (0, 1):
                     rc, out = T._tmux("select-window", "-t", windows[index])
                     self.assertEqual(rc, 0, out)
+                    pane_pid = T._format(windows[index], "#{pane_pid}")
                     os.write(client.master, b"/exit\r")
                     self.assertTrue(T.wait_for(
-                        lambda: not T._window_exists(windows[index])),
+                        lambda: subprocess.run(
+                            ["pgrep", "-P", pane_pid],
+                            capture_output=True).returncode != 0
+                        and T._format(windows[index], "#{pane_current_command}")
+                        in ("sh", "bash", "zsh"), timeout=15),
+                        box.capture(windows[index]))
+                    self.assertTrue(T._window_exists(windows[index]))
+                    os.write(client.master, b"printf '%s%s\\n' 'shell-' 'after-exit'\r")
+                    self.assertTrue(T.wait_for(
+                        lambda: "shell-after-exit" in box.capture(windows[index])),
                         box.capture(windows[index]))
                     if index == 0:
                         self.assertTrue(T._window_exists(windows[1]))

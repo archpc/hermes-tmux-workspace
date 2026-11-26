@@ -1,10 +1,10 @@
 #!/bin/zsh
 # tmux-attach — start or reattach tmux from a freshly opened terminal window.
 #
-#   no sessions              -> create and attach
-#   single session, job live -> attach straight away (reconnect wins)
-#   single session, idle     -> attach, or ask if another client already holds it
-#   several sessions         -> picker, default = last used, busy ones marked
+#   no sessions                -> create and attach
+#   single session, unattached -> attach straight away
+#   single session, attached   -> ask [j]oin, [n]ew, [q]uit
+#   several sessions           -> picker, default = last used, busy ones marked
 #
 # Job detection uses the pane tty's foreground process group (catches anything
 # that takes the terminal) plus any direct child of the pane shell (catches
@@ -99,6 +99,56 @@ TMUX_ARGS=()
 [[ -n ${TMUX_ATTACH_CONFIG:-} ]] && TMUX_ARGS+=(-f "$TMUX_ATTACH_CONFIG")
 tmx() { $TMUX_BIN "${TMUX_ARGS[@]}" "$@" }
 
+ATTACH_LOCK_DIR=""
+ATTACH_LOCK_HELD=0
+
+release_attach_lock() {
+  if [[ $ATTACH_LOCK_HELD == 1 && -n $ATTACH_LOCK_DIR ]]; then
+    if [[ -r "$ATTACH_LOCK_DIR/pid" ]] && [[ $(<"$ATTACH_LOCK_DIR/pid" 2>/dev/null) == $$ ]]; then
+      rm -rf "$ATTACH_LOCK_DIR" 2>/dev/null
+    fi
+    ATTACH_LOCK_HELD=0
+  fi
+}
+
+acquire_attach_lock() {
+  [[ $ATTACH_LOCK_HELD == 1 ]] && return 0
+  local sock_base="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)"
+  local sock_name="${TMUX_ATTACH_SOCKET:-default}"
+  sock_name="${sock_name//[^A-Za-z0-9._-]/_}"
+  mkdir -p -m 0700 "$sock_base" 2>/dev/null || return 0
+  ATTACH_LOCK_DIR="$sock_base/.attach-${sock_name}.lock"
+
+  local tries=0 owner="" mtime=0 now=0
+  while (( tries < 250 )); do
+    if mkdir "$ATTACH_LOCK_DIR" 2>/dev/null; then
+      print -r -- $$ > "$ATTACH_LOCK_DIR/pid" 2>/dev/null
+      ATTACH_LOCK_HELD=1
+      return 0
+    fi
+    owner=""
+    [[ -r "$ATTACH_LOCK_DIR/pid" ]] && owner=$(<"$ATTACH_LOCK_DIR/pid" 2>/dev/null)
+    if [[ -n $owner ]]; then
+      if ! kill -0 "$owner" 2>/dev/null; then
+        rm -rf "$ATTACH_LOCK_DIR" 2>/dev/null
+        continue
+      fi
+    else
+      mtime=$(stat -f %m "$ATTACH_LOCK_DIR" 2>/dev/null || print 0)
+      now=$(date +%s 2>/dev/null || print 0)
+      if (( now - mtime > 2 )); then
+        rm -rf "$ATTACH_LOCK_DIR" 2>/dev/null
+        continue
+      fi
+    fi
+    sleep 0.02
+    (( tries++ ))
+  done
+  return 0
+}
+
+trap 'release_attach_lock' EXIT INT TERM HUP
+
 hx_home() {        # Hermes state root, as this shell resolves it
   print -r -- "${HERMES_HOME:-$HOME/.hermes}"
 }
@@ -110,7 +160,7 @@ hx_home() {        # Hermes state root, as this shell resolves it
 # Names are compared with the `#N` suffix `free_window_name` adds when a foreign
 # window already holds `agents` or `hx:mail`.
 workspace_healthy() {   # $1 = exact session name; true when nothing to build
-  local s=$1 row name ours rest key home key_found="" home_found="" mail=0 pid
+  local s=$1 row name ours rest key home key_found="" home_found="" pid
   local rows=$(tmx list-windows -t "=$s" \
     -F '#{window_name}|#{@hx}|#{@hx_key}|#{@hx_home}' 2>/dev/null)
   [[ -z $rows ]] && return 1
@@ -127,11 +177,9 @@ workspace_healthy() {   # $1 = exact session name; true when nothing to build
         key_found=$key
         home_found=$home
       fi
-    elif [[ $name == hx:mail || $name == 'hx:mail#'* ]]; then
-      mail=1
     fi
   done
-  [[ -z $key_found || $mail == 0 ]] && return 1
+  [[ -z $key_found ]] && return 1
   local root=${home_found:-$(hx_home)}
   local pidfile="$root/cache/hermes-tmux/sessions/${key_found}/watch.pid"
   if [[ -r $pidfile ]]; then
@@ -204,28 +252,32 @@ ensure_workspace() {    # $1 = exact session name, the only session touched
 }
 
 new_session() {    # create a session with a free name, then attach
+  acquire_attach_lock
   local base=main name n=2
   name=$base
   # "=name" is an exact target: a bare name is a prefix match, so looking for
   # "main" would report a free name as taken whenever "main-2" exists.
-  tmx has-session -t "=$name" 2>/dev/null && name="${base}-2"
-  while tmx has-session -t "=$name" 2>/dev/null; do
-    name="${base}-${n}"
-    (( n++ ))
-  done
+  if tmx has-session -t "=$name" 2>/dev/null; then
+    while :; do
+      name="${base}-${n}"
+      (( n++ ))
+      tmx has-session -t "=$name" 2>/dev/null || break
+    done
+  fi
   # Create detached, then attach. `has-session` + `new-session` is two steps,
-  # so another window can take the name in between; creating first lets the
-  # failure be retried with the next free name instead of losing the terminal
-  # to a "duplicate session" error.
+  # so even with the per-socket lock another tool can race; creating first lets
+  # a duplicate-session failure be retried with the next free name.
   local tries=0
   while [[ $DRY == 0 && $tries -lt 20 ]]; do
     if tmx new-session -d -s "$name" -c "${HOME}" 2>/dev/null; then
       ensure_workspace "$name"
+      release_attach_lock
       exec $TMUX_BIN "${TMUX_ARGS[@]}" attach-session -t "$name"
     fi
     name="${base}-${n}"
     (( n++, tries++ ))
   done
+  release_attach_lock
   if [[ $DRY == 0 ]]; then
     print -u2 -- "tmux-attach: could not create a named session after 20 attempts"
     exit 1
@@ -236,6 +288,7 @@ new_session() {    # create a session with a free name, then attach
 
 attach_to() {      # $1 = session_name, $REASON = why (dry-run only)
   ensure_workspace "$1"
+  release_attach_lock
   if [[ $DRY == 1 ]]; then
     print "attach: $1${REASON:+   ($REASON)}"
     exit 0
@@ -244,11 +297,13 @@ attach_to() {      # $1 = session_name, $REASON = why (dry-run only)
 }
 
 # ---------------- main ---------------------------------------------------------
+acquire_attach_lock
 sessions=(${(f)"$(tmx list-sessions -F '#{session_name}' 2>/dev/null)"})
 sessions=(${sessions:#})
 
 (( ${#sessions} == 0 )) && new_session
 (( FORCE_NEW == 1 )) && new_session
+release_attach_lock
 
 # Default target: most recently used session.
 # '|' as the field separator: a session name may contain a space, and the old
@@ -257,14 +312,18 @@ last=$(tmx list-sessions -F '#{session_last_attached}|#{session_name}' 2>/dev/nu
   | sort -t'|' -k1,1 -n -r | head -1 | cut -d'|' -f2-)
 [[ -z $last ]] && last=${sessions[1]}
 
-# Single session: reconnect if a job is live, else ask only when someone else holds it.
+# Single session: attach directly when unattached; if another client already holds it, ask.
 if (( ${#sessions} == 1 )); then
   only=${sessions[1]}
-  REASON="job running"
-  session_busy "$only" && attach_to "$only"
-  REASON="idle, single session"
   clients=$(tmx display-message -p -t "$only" '#{session_attached}' 2>/dev/null)
   if [[ -n $clients && $clients != 0 ]]; then
+    REASON="already attached ($clients client(s))"
+    if [[ $DRY == 1 ]]; then
+      ensure_workspace "$only"
+      print -r -- "$only is already open in $clients terminal window(s)."
+      print -r -- "prompt: [j]oin it, [n]ew session, [q]uit?"
+      exit 0
+    fi
     print -r -- "$only is already open in $clients terminal window(s)."
     print -rn -- "[j]oin it, [n]ew session, [q]uit? "
     reply=""
@@ -279,6 +338,11 @@ if (( ${#sessions} == 1 )); then
       *)      attach_to "$only" ;;
     esac
   fi
+  if session_busy "$only"; then
+    REASON="job running"
+  else
+    REASON="idle, single session"
+  fi
   attach_to "$only"
 fi
 
@@ -291,6 +355,10 @@ for s in $sessions; do
   print -r -- "  $i) $s${note:+   ($note)}"
   (( i++ ))
 done
+if [[ $DRY == 1 ]]; then
+  print -r -- "prompt: Attach to [$last], number to choose, [n]ew, [q]uit (default: $last)"
+  attach_to "$last"
+fi
 print -rn -- "Attach to [$last], number to choose, [n]ew, [q]uit: "
 reply=""
 # Same rule as the single-session prompt: EOF quits, an empty line takes the

@@ -23,13 +23,18 @@ the script wrote about itself.
 
 from __future__ import annotations
 
+import concurrent.futures
+import fcntl
 import os
 import pty
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -310,20 +315,22 @@ class AttachBootstrap(unittest.TestCase):
         self.assert_clean_workspace("main")
         self.assertEqual(1, len(_named("main", MAIL)), "mail duplicated while repairing agents")
 
-    def test_04_missing_mail_is_rebuilt_without_touching_agents(self):
+    def test_04_missing_mail_does_not_trigger_rebuild(self):
         self.run_hook()
         self.assertTrue(self.build_ready())
         agents = _named("main", AGENTS)[0]
         key = agents[3]
         pid = _coordinator_pid(key, self.home)
         _tmux("kill-window", "-t", _named("main", MAIL)[0][0])
+        logs_before = [p.stat().st_mtime for p in self.bootstrap_logs("main")]
         rc, out = self.run_hook()
         self.assertEqual(0, rc, out)
-        self.assertTrue(self.build_ready(), "mail not restored")
+        time.sleep(1.0)
         self.assertEqual(agents, _named("main", AGENTS)[0], "agents window replaced")
         self.assertEqual(pid, _coordinator_pid(key, self.home),
                          "coordinator restarted for a missing mail window")
-        self.assert_clean_workspace("main")
+        self.assertEqual(logs_before, [p.stat().st_mtime for p in self.bootstrap_logs("main")],
+                         "workspace rebuilt although agents and coordinator were healthy")
 
     def test_05_partial_workspace_with_dead_coordinator(self):
         self.run_hook()
@@ -520,6 +527,95 @@ class AttachBootstrap(unittest.TestCase):
         rc, out = self.run_hook()
         self.assertEqual(0, rc, out)
         self.assertEqual(before, _windows("main"), "a second bootstrap window was created")
+
+    def test_18_concurrent_attaches_on_empty_server_create_single_main(self):
+        # 3 concurrent tmux-attach calls when 0 sessions exist must serialize
+        # and create ONLY `main`, never racing into `main-2` / `main-3`.
+        self.assertEqual([], _sessions())
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [pool.submit(self.run_hook, HERMES_TMUX="0") for _ in range(3)]
+            results = [f.result(timeout=30) for f in futs]
+        for rc, out in results:
+            self.assertEqual(0, rc, out)
+            self.assertIn("attach intercepted", out)
+        self.assertEqual(["main"], _sessions())
+
+    def _attach_client(self, session: str):
+        """Attach a real tmux client on a sized pty and wait until tmux counts it."""
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        proc = subprocess.Popen(
+            [_TMUX, "-L", SOCKET, "-f", CONFIG, "attach-session", "-t", session],
+            stdin=slave, stdout=slave, stderr=slave,
+            env=self.env(), close_fds=True, start_new_session=True)
+        os.close(slave)
+
+        def _drain():
+            try:
+                while os.read(master, 65536):
+                    pass
+            except OSError:
+                pass
+
+        threading.Thread(target=_drain, daemon=True).start()
+        try:
+            self.assertTrue(
+                _wait_for(lambda: _tmux("display-message", "-p", "-t", "=%s:" % session,
+                                       "#{session_attached}")[1].strip() == "1", 10),
+                "client did not attach")
+        except Exception:
+            self._close_client(proc, master)
+            raise
+        return proc, master
+
+    def _close_client(self, proc, master):
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        try:
+            os.close(master)
+        except OSError:
+            pass
+
+    def test_19_busy_attached_single_session_prompts_instead_of_hijacking(self):
+        _tmux("new-session", "-d", "-s", "main", "-c", str(self.tmp))
+        _tmux("send-keys", "-t", "=main:", "sleep 30", "C-m")
+        self.assertTrue(
+            _wait_for(lambda: _tmux("display-message", "-p", "-t", "=main:",
+                                   "#{pane_current_command}")[1].strip() == "sleep", 10),
+            "foreground job did not start")
+        client_proc, master = self._attach_client("main")
+        try:
+            rc, out = self.run_hook(reply="q\n", HERMES_TMUX="0")
+            self.assertEqual(0, rc, out)
+            self.assertIn("[j]oin it, [n]ew session, [q]uit?", out)
+            self.assertNotIn("attach intercepted", out)
+            self.assertEqual(["main"], _sessions())
+        finally:
+            self._close_client(client_proc, master)
+
+    def test_20_dry_run_never_blocks_on_attached_or_multi_session(self):
+        # Single attached session: --dry-run must exit 0 without blocking on read.
+        _tmux("new-session", "-d", "-s", "main", "-c", str(self.tmp))
+        client_proc, master = self._attach_client("main")
+        try:
+            rc, out = self.run_hook(args=("--dry-run",), timeout=5.0, HERMES_TMUX="0")
+            self.assertEqual(0, rc, out)
+            self.assertIn("already open in 1 terminal window(s)", out)
+            self.assertIn("prompt:", out)
+        finally:
+            self._close_client(client_proc, master)
+
+        # Multiple sessions: --dry-run must exit 0 without blocking on picker read.
+        _tmux("new-session", "-d", "-s", "main-2", "-c", str(self.tmp))
+        rc, out = self.run_hook(args=("--dry-run",), timeout=5.0, HERMES_TMUX="0")
+        self.assertEqual(0, rc, out)
+        self.assertIn("tmux sessions:", out)
+        self.assertIn("attach:", out)
 
 def tearDownModule():
     if SKIP:

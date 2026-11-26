@@ -84,10 +84,53 @@ class InteractiveTabTest(unittest.TestCase):
                 first, second = tabs
                 self.tmux("select-window", "-t", first[0])
                 os.write(client.master, b"/exit\r")
-                self.assertTrue(T.wait_for(lambda: not T._window_exists(first[0])))
+                self.assertTrue(T.wait_for(
+                    lambda: T._format(first[1], "#{pane_current_command}") in ("sh", "bash", "zsh")),
+                    box.capture(first[1]))
+                self.assertTrue(T._window_exists(first[0]))
+                os.write(client.master, b"printf '%s%s\\n' 'fallback-' 'ok'\r")
+                self.assertTrue(T.wait_for(lambda: "fallback-ok" in box.capture(first[1])),
+                                box.capture(first[1]))
                 self.assertTrue(T._window_exists(shell))
                 self.tmux("select-window", "-t", second[0])
                 os.write(client.master, b"still here\r")
                 self.assertTrue(T.wait_for(lambda: "received:still here" in box.capture(second[1])))
+            finally:
+                client.close()
+
+    def test_shift_c_crash_keeps_window_open_with_stderr_and_shell(self):
+        with T.Sandbox() as box:
+            fragment = T.REPO / "scripts" / "hermes-tab.conf"
+            self.tmux("source-file", str(fragment))
+            self.addCleanup(T._tmux, "unbind-key", "C")
+            self.tmux("set-option", "-t", box.name, "default-shell", "/bin/sh")
+            self.tmux("set-option", "-t", box.name, "update-environment", "")
+            self.tmux("set-environment", "-t", box.name, "PATH", f"{box.home}:{os.environ['PATH']}")
+            self.tmux("set-environment", "-t", box.name, "SHELL", "/bin/sh")
+            launcher = box.home / "hermes"
+            launcher.write_text(
+                '#!/bin/sh\n'
+                'printf "hermes-crash: fatal stderr\\n" >&2\n'
+                'exit 42\n', encoding="utf-8")
+            launcher.chmod(0o700)
+            client = Client(box.name, box.columns, box.rows)
+            try:
+                self.assertTrue(T.wait_for(lambda: bool(self.tmux("list-clients", "-t", box.name))))
+                start = T._pane_window(box.pane_id)
+                os.write(client.master, b"\x02C")
+                self.assertTrue(T.wait_for(lambda: T._format(box.name, "#{window_id}") != start))
+                window = T._format(box.name, "#{window_id}")
+                pane = T._format(box.name, "#{pane_id}")
+                self.assertEqual(T._window_name(window), "Hermes")
+                self.assertTrue(T.wait_for(
+                    lambda: "hermes-crash: fatal stderr" in box.capture(pane)),
+                    box.capture(pane))
+                self.assertTrue(T.wait_for(
+                    lambda: T._format(pane, "#{pane_current_command}") in ("sh", "bash", "zsh")),
+                    box.capture(pane))
+                self.assertTrue(T._window_exists(window))
+                os.write(client.master, b"printf '%s%s\\n' 'shell-' 'alive'\r")
+                self.assertTrue(T.wait_for(lambda: "shell-alive" in box.capture(pane)),
+                                box.capture(pane))
             finally:
                 client.close()
