@@ -234,6 +234,10 @@ def parse_log(path: Path) -> Dict[str, Any]:
                 if sm is not None:
                     session_id = sm.group("sid")
             continue
+        if session_id is None and event.get("role") == "session":
+            tokens = (event.get("text") or "").strip().split()
+            if tokens:
+                session_id = tokens[0]
         events.append(event)
 
     result["session_id"] = session_id
@@ -720,6 +724,113 @@ def _db_row_for_task(
     return db_rows.get(delegation_id)
 
 
+def _db_task_result_entry(
+    db_row: Optional[Dict[str, Any]], task_index: int
+) -> Optional[Dict[str, Any]]:
+    """Return the per-task entry dict from ``db_row['result_json']['results']`` if present."""
+    if not db_row:
+        return None
+    raw = db_row.get("result_json")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    results = payload.get("results")
+    if not isinstance(results, list):
+        return None
+    for entry in results:
+        if not isinstance(entry, dict):
+            continue
+        raw_idx = entry.get("task_index")
+        if raw_idx is None:
+            continue
+        try:
+            if int(raw_idx) == task_index:
+                return entry
+        except (TypeError, ValueError):
+            continue
+    if 0 <= task_index < len(results):
+        cand = results[task_index]
+        if isinstance(cand, dict) and "task_index" not in cand:
+            return cand
+    return None
+
+
+def _db_subagent_sessions(home: Optional[Path] = None) -> Dict[Tuple[str, str], List[str]]:
+    """Map ``(parent_session_id, _subagent_id)`` -> matching SessionDB session ids (read-only)."""
+    path = _db_path(home)
+    try:
+        if not path.is_file():
+            return {}
+    except Exception:
+        return {}
+
+    uri = "file:" + str(path) + "?mode=ro"
+    connection = None
+    mapping: Dict[Tuple[str, str], List[str]] = {}
+    try:
+        connection = sqlite3.connect(uri, uri=True, timeout=0.5)
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT id, parent_session_id, model_config FROM sessions "
+            "WHERE parent_session_id IS NOT NULL AND model_config LIKE '%\"_subagent_id\"%'"
+        )
+        for sid, parent_sid, raw_cfg in cursor.fetchall():
+            if not isinstance(sid, str) or not sid or not isinstance(parent_sid, str) or not parent_sid:
+                continue
+            if not isinstance(raw_cfg, str) or not raw_cfg:
+                continue
+            try:
+                cfg = json.loads(raw_cfg)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(cfg, dict):
+                continue
+            sub_id = cfg.get("_subagent_id")
+            if isinstance(sub_id, str) and sub_id.strip():
+                mapping.setdefault((parent_sid.strip(), sub_id.strip()), []).append(sid)
+        return mapping
+    except Exception:
+        return mapping
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
+
+
+def _resolve_db_session_id(
+    db_row: Optional[Dict[str, Any]],
+    task_index: int,
+    subagent_sessions: Optional[Dict[Tuple[str, str], List[str]]],
+) -> Optional[str]:
+    """Deterministically resolve a child session_id from ``async_delegations`` + ``sessions``."""
+    entry = _db_task_result_entry(db_row, task_index)
+    if entry is None:
+        return None
+    raw_sid = entry.get("session_id")
+    if isinstance(raw_sid, str) and raw_sid.strip():
+        return raw_sid.strip()
+    sub_id = entry.get("subagent_id")
+    parent_sid = db_row.get("parent_session_id") if db_row else None
+    if (
+        isinstance(sub_id, str)
+        and sub_id.strip()
+        and isinstance(parent_sid, str)
+        and parent_sid.strip()
+        and subagent_sessions is not None
+    ):
+        matches = subagent_sessions.get((parent_sid.strip(), sub_id.strip())) or []
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
 def _db_task_verdict(
     db_row: Optional[Dict[str, Any]], task_index: int, unit_task_count: int
 ) -> Tuple[Optional[str], Optional[str]]:
@@ -910,12 +1021,28 @@ def load_workers(
         db_rows = db_delegations(home)
         manifests = load_manifests(home, limit=limit, db_rows=db_rows)
         reviews = load_reviews(home)
+        subagent_sessions: Optional[Dict[Tuple[str, str], List[str]]] = None
+        needs_subagent_lookup = False
+        for _, m in manifests:
+            raw_tasks = m.get("tasks")
+            if not isinstance(raw_tasks, list):
+                continue
+            if any(
+                isinstance(t, dict)
+                and not (isinstance(t.get("session_id"), str) and t.get("session_id", "").strip())
+                for t in raw_tasks
+            ):
+                needs_subagent_lookup = True
+                break
+        if needs_subagent_lookup:
+            subagent_sessions = _db_subagent_sessions(home)
 
         for manifest_path, manifest in manifests:
             try:
                 workers.extend(
                     _workers_for_manifest(
-                        manifest_path, manifest, db_rows, reviews
+                        manifest_path, manifest, db_rows, reviews,
+                        subagent_sessions=subagent_sessions,
                     )
                 )
             except Exception:
@@ -948,6 +1075,7 @@ def _workers_for_manifest(
     manifest: Dict[str, Any],
     db_rows: Dict[str, Dict[str, Any]],
     reviews: Dict[str, Any],
+    subagent_sessions: Optional[Dict[Tuple[str, str], List[str]]] = None,
 ) -> List[Worker]:
     delegation_id = manifest.get("delegation_id")
     if not isinstance(delegation_id, str) or not delegation_id:
@@ -1024,6 +1152,8 @@ def _workers_for_manifest(
             if isinstance(raw_sid, str) and raw_sid.strip()
             else log.get("session_id")
         )
+        if not session_id:
+            session_id = _resolve_db_session_id(task_db_row, index, subagent_sessions)
 
         summary = log.get("summary")
         duration = log.get("duration_s")
