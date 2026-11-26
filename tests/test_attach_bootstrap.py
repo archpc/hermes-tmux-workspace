@@ -50,7 +50,7 @@ CONFIG = "/dev/null"
 AGENTS = "agents"
 MAIL = "hx:mail"
 TESTBENCH = "hx:testbench"
-PERMANENT_TABS = (AGENTS, MAIL, TESTBENCH)
+PERMANENT_TABS = (AGENTS,)
 BOOTSTRAP = "hx:bootstrap"
 
 
@@ -313,7 +313,7 @@ class AttachBootstrap(unittest.TestCase):
         self.assertEqual(0, rc, out)
         self.assertTrue(self.build_ready(), "agents not restored")
         self.assert_clean_workspace("main")
-        self.assertEqual(1, len(_named("main", MAIL)), "mail duplicated while repairing agents")
+        self.assertEqual(0, len(_named("main", MAIL)), "mail unexpectedly opened while repairing agents")
 
     def test_04_missing_mail_does_not_trigger_rebuild(self):
         self.run_hook()
@@ -321,7 +321,8 @@ class AttachBootstrap(unittest.TestCase):
         agents = _named("main", AGENTS)[0]
         key = agents[3]
         pid = _coordinator_pid(key, self.home)
-        _tmux("kill-window", "-t", _named("main", MAIL)[0][0])
+        self.assertEqual([], _named("main", MAIL), "mail should not be auto-opened")
+        self.assertEqual([], _named("main", TESTBENCH), "testbench should not be auto-opened")
         logs_before = [p.stat().st_mtime for p in self.bootstrap_logs("main")]
         rc, out = self.run_hook()
         self.assertEqual(0, rc, out)
@@ -338,7 +339,6 @@ class AttachBootstrap(unittest.TestCase):
         agents = _named("main", AGENTS)[0]
         old_pid = _coordinator_pid(agents[3], self.home)
         os.kill(old_pid, signal.SIGTERM)
-        _tmux("kill-window", "-t", _named("main", MAIL)[0][0])
         self.assertTrue(_wait_for(lambda: not _alive(old_pid), 10),
                         "coordinator did not stop")
         rc, out = self.run_hook()
@@ -465,9 +465,7 @@ class AttachBootstrap(unittest.TestCase):
         # would rebuild it on every attach.
         self.run_hook()
         self.assertTrue(self.build_ready())
-        mail = _named("main", MAIL)[0][0]
         agents = _named("main", AGENTS)[0][0]
-        _tmux("rename-window", "-t", mail, "hx:mail#2")
         _tmux("rename-window", "-t", agents, "agents#2")
         key = _named("main", "agents#2")[0][3]
         pid = _coordinator_pid(key, self.home)
@@ -479,7 +477,7 @@ class AttachBootstrap(unittest.TestCase):
         self.assertEqual(windows, _windows("main"), "renamed tabs treated as missing")
         self.assertEqual(pid, _coordinator_pid(key, self.home))
         self.assertEqual(logs_before, [p.stat().st_mtime for p in self.bootstrap_logs("main")],
-                         "re-bootstrapped although both renamed tabs were present")
+                         "re-bootstrapped although renamed agents tab was present")
 
     def test_15_falsey_opt_out_spellings(self):
         # The tool's gate accepts 0/false/no/off/disable/disabled; the hook must
