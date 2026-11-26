@@ -581,51 +581,121 @@ def _open_readonly_store(home: Path):
         backend.close()
 
 
-def _find_hermes_python(agent_root: Optional[Path]) -> Optional[str]:
-    """Locate a Python 3.11+ interpreter capable of importing hermes-agent modules."""
+def _find_hermes_launcher(agent_root: Optional[Path]) -> Optional[str]:
+    """Locate the installed ``hermes`` launcher script."""
     candidates: List[str] = []
     if agent_root is not None:
-        for rel in ("venv/bin/python", ".venv/bin/python"):
+        local_launcher = agent_root / ".hermes" / "bin" / "hermes"
+        if local_launcher.is_file() and os.access(local_launcher, os.X_OK):
+            candidates.append(str(local_launcher))
+    which_hermes = shutil.which("hermes")
+    if which_hermes and os.path.isfile(which_hermes) and os.access(which_hermes, os.X_OK):
+        candidates.append(which_hermes)
+    return candidates[0] if candidates else None
+
+
+def _resolve_hermes_runtime(agent_root: Optional[Path]) -> Optional[Tuple[str, str]]:
+    """Resolve the authoritative Hermes runtime ``(mode, python_executable)``.
+
+    Prefers the installed ``hermes --print-runtime-command`` store Python
+    (which activates the committed Hermes dependency environment via
+    ``hermes_bootstrap``), falling back to a checkout-local virtualenv only
+    when no store launcher is available. Never picks an arbitrary bare
+    ``python3.x`` from PATH that lacks Hermes dependencies.
+    """
+    launcher = _find_hermes_launcher(agent_root)
+    if launcher is not None:
+        probe_env = dict(os.environ)
+        probe_env.pop("HERMES_HOME", None)
+        probe_env.pop("PYTHONPATH", None)
+        probe_env.pop("PYTHONHOME", None)
+        probe_env.pop("VIRTUAL_ENV", None)
+        probe_env["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
+        try:
+            proc = subprocess.run(
+                [launcher, "--print-runtime-command"],
+                capture_output=True,
+                text=True,
+                env=probe_env,
+                timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                cmd = json.loads(proc.stdout)
+                if (
+                    isinstance(cmd, list)
+                    and cmd
+                    and isinstance(cmd[0], str)
+                    and os.path.isfile(cmd[0])
+                    and os.access(cmd[0], os.X_OK)
+                ):
+                    return ("store_bootstrap", cmd[0])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+
+    if agent_root is not None:
+        current = os.path.realpath(sys.executable)
+        for rel in (".venv/bin/python", "venv/bin/python"):
             cand = agent_root / rel
             if cand.is_file() and os.access(cand, os.X_OK):
-                candidates.append(str(cand))
-    for name in ("python3.14", "python3.13", "python3.12", "python3.11"):
-        found = shutil.which(name)
-        if found:
-            candidates.append(found)
-    current = os.path.realpath(sys.executable)
-    for cand in candidates:
-        if os.path.realpath(cand) != current:
-            return cand
+                if os.path.realpath(str(cand)) != current:
+                    return ("venv", str(cand))
     return None
 
 
-def _export_via_hermes_python(
-    py_exe: str,
+def _export_via_hermes_runtime(
+    runtime: Tuple[str, str],
     agent_root: Path,
     sid: str,
     target_home: Path,
     active_note: Optional[str],
 ) -> Tuple[Optional[str], Optional[str]]:
-    """Delegate in-memory SessionDB markdown export to a compatible Python interpreter."""
+    """Delegate in-memory SessionDB markdown export to the resolved Hermes runtime."""
+    mode, py_exe = runtime
     repo_root = str(Path(__file__).resolve().parent.parent)
-    code = (
-        "import json, sys; from pathlib import Path; "
-        "from hermes_tmux.transcript import export_session_markdown; "
-        "md, err = export_session_markdown(sys.argv[1], home=Path(sys.argv[2]), "
-        "active_note=(sys.argv[3] or None)); "
-        "sys.stdout.write(json.dumps({'md': md, 'err': err}))"
-    )
     env = dict(os.environ)
-    existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = os.pathsep.join(
-        p for p in (repo_root, str(agent_root), existing_pp) if p
-    )
     env["HERMES_AGENT_ROOT"] = str(agent_root)
     env["_HERMES_TMUX_EXPORT_SUBPROC"] = "1"
+
+    if mode == "store_bootstrap":
+        env.pop("PYTHONHOME", None)
+        env.pop("PYTHONPATH", None)
+        env.pop("VIRTUAL_ENV", None)
+        env.pop("HERMES_HOME", None)
+        env["HERMES_DISABLE_LAZY_INSTALLS"] = "1"
+        code = (
+            "import contextlib, json, os, sys; from pathlib import Path; "
+            "os.environ.pop('PYTHONHOME', None); os.environ.pop('PYTHONPATH', None); "
+            "os.environ.pop('VIRTUAL_ENV', None); os.environ.pop('HERMES_HOME', None); "
+            "repo_root, agent_root, sid, target_home, active_note = sys.argv[1:6]; "
+            "sys.path.insert(0, agent_root); "
+            "sys._hermes_pin_default_home = True; "
+            "ctx = contextlib.redirect_stdout(sys.stderr)\n"
+            "with ctx:\n"
+            "    import hermes_bootstrap\n"
+            "if repo_root not in sys.path:\n"
+            "    sys.path.insert(0, repo_root)\n"
+            "from hermes_tmux.transcript import export_session_markdown\n"
+            "md, err = export_session_markdown(sid, home=Path(target_home), active_note=(active_note or None))\n"
+            "sys.stdout.write(json.dumps({'md': md, 'err': err}))\n"
+        )
+        argv = [py_exe, "-I", "-c", code, repo_root, str(agent_root), sid, str(target_home), active_note or ""]
+    else:
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = os.pathsep.join(
+            p for p in (repo_root, str(agent_root), existing_pp) if p
+        )
+        code = (
+            "import json, sys; from pathlib import Path; "
+            "from hermes_tmux.transcript import export_session_markdown; "
+            "md, err = export_session_markdown(sys.argv[1], home=Path(sys.argv[2]), "
+            "active_note=(sys.argv[3] or None)); "
+            "sys.stdout.write(json.dumps({'md': md, 'err': err}))"
+        )
+        argv = [py_exe, "-c", code, sid, str(target_home), active_note or ""]
+
     try:
         proc = subprocess.run(
-            [py_exe, "-c", code, sid, str(target_home), active_note or ""],
+            argv,
             capture_output=True,
             text=True,
             env=env,
@@ -642,6 +712,49 @@ def _export_via_hermes_python(
         return payload.get("md"), payload.get("err")
     except (ValueError, TypeError) as exc:
         return None, "invalid SessionDB export response: %s" % exc
+
+
+def _try_export_in_process(
+    sid: str,
+    target_home: Path,
+    active_note: Optional[str],
+) -> Tuple[Optional[str], Optional[str], bool]:
+    """Attempt in-process SessionDB export.
+
+    Returns ``(markdown_text, error_message, needs_delegation)``.
+    """
+    if not _ensure_hermes_agent_importable():
+        return None, None, True
+
+    try:
+        from hermes_cli.session_export import to_legacy_export_dict
+        from hermes_cli.session_export_md import render_session_markdown
+
+        with _open_readonly_store(target_home) as store:
+            record = store.maintenance.export_session_lineage(sid, include_compacted=True)
+            if record is None:
+                record = store.maintenance.export_session(sid, include_compacted=True)
+            if record is None:
+                return None, (
+                    "session %r not found in SessionDB "
+                    "(it may have been pruned or not yet committed)" % sid
+                ), False
+            data = to_legacy_export_dict(record, session_id=sid)
+        rendered = render_session_markdown(data, fmt="md")
+    except ModuleNotFoundError as exc:
+        return None, "could not read SessionDB for %r: %s" % (sid, exc), True
+    except Exception as exc:
+        return None, "could not read SessionDB for %r: %s" % (sid, exc), False
+
+    if active_note:
+        rendered = active_note.rstrip() + "\n\n" + rendered
+    elif data.get("ended_at") in (None, ""):
+        note = (
+            "> Note: session `%s` is still active or has no ended_at timestamp; "
+            "showing committed messages so far." % sid
+        )
+        rendered = note + "\n\n" + rendered
+    return rendered, None, False
 
 
 def export_session_markdown(
@@ -666,46 +779,25 @@ def export_session_markdown(
     if not db_path.is_file():
         return None, "SessionDB not found at %s" % db_path
 
-    if not _ensure_hermes_agent_importable():
-        if not os.environ.get("_HERMES_TMUX_EXPORT_SUBPROC"):
-            agent_root = _find_hermes_agent_root()
-            py_exe = _find_hermes_python(agent_root)
-            if agent_root is not None and py_exe is not None:
-                return _export_via_hermes_python(
-                    py_exe, agent_root, sid, target_home, active_note
-                )
-        return None, (
+    md, err, needs_delegation = _try_export_in_process(sid, target_home, active_note)
+    if not needs_delegation:
+        return md, err
+
+    if not os.environ.get("_HERMES_TMUX_EXPORT_SUBPROC"):
+        agent_root = _find_hermes_agent_root()
+        runtime = _resolve_hermes_runtime(agent_root)
+        if agent_root is not None and runtime is not None:
+            return _export_via_hermes_runtime(
+                runtime, agent_root, sid, target_home, active_note
+            )
+
+    return None, (
+        err
+        or (
             "Hermes SessionDB modules not found "
             "(set HERMES_AGENT_ROOT or install ~/.hermes/hermes-agent)"
         )
-
-    from hermes_cli.session_export import to_legacy_export_dict
-    from hermes_cli.session_export_md import render_session_markdown
-
-    try:
-        with _open_readonly_store(target_home) as store:
-            record = store.maintenance.export_session_lineage(sid, include_compacted=True)
-            if record is None:
-                record = store.maintenance.export_session(sid, include_compacted=True)
-            if record is None:
-                return None, (
-                    "session %r not found in SessionDB "
-                    "(it may have been pruned or not yet committed)" % sid
-                )
-            data = to_legacy_export_dict(record, session_id=sid)
-    except Exception as exc:
-        return None, "could not read SessionDB for %r: %s" % (sid, exc)
-
-    rendered = render_session_markdown(data, fmt="md")
-    if active_note:
-        rendered = active_note.rstrip() + "\n\n" + rendered
-    elif data.get("ended_at") in (None, ""):
-        note = (
-            "> Note: session `%s` is still active or has no ended_at timestamp; "
-            "showing committed messages so far." % sid
-        )
-        rendered = note + "\n\n" + rendered
-    return rendered, None
+    )
 
 
 def emit_transcript_output(
