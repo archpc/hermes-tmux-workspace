@@ -751,5 +751,124 @@ class TestReviews(FixtureMixin):
         self.assertEqual(workers["deleg_sid01#1"].session_id, "sess_from_manifest")
 
 
+class TestTimestampProvenance(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="hx_ts_")
+        self.home = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_88bd6d8b_1s_pre_manifest_skew_does_not_roll_next_day(self):
+        log_path = self.home / "cache" / "delegation" / "live" / "deleg_88bd6d8b" / "task-0.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            "=== Hermes subagent live transcript ===\n"
+            "delegation: deleg_88bd6d8b   task: 0\n"
+            "started: 2026-11-26 07:43:29\n"
+            "========================================\n"
+            "07:43:29 user     | kickoff\n"
+            "07:43:30 start    | Implement candidate\n"
+            "07:46:02 final    | status=completed duration=152.22s summary: Done.\n"
+            "07:51:43 final    | end status=completed exit_reason=completed\n",
+            encoding="utf-8",
+        )
+        manifest = {
+            "delegation_id": "deleg_88bd6d8b",
+            "started": "2026-11-26 07:43:30",
+            "tasks": [{
+                "index": 0,
+                "goal": "Implement candidate",
+                "log": str(log_path),
+                "status": "completed",
+                "exit_reason": "completed",
+            }],
+        }
+        (log_path.parent / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        workers = {w.key: w for w in load_workers(self.home)}
+        w = workers["deleg_88bd6d8b#0"]
+        self.assertEqual(w.started, "2026-11-26 07:43:29")
+        self.assertEqual(w.last_event, "2026-11-26 07:51:43")
+        self.assertEqual(w.completed_at, "2026-11-26 07:51:43")
+
+    def test_multiday_midnight_rollover_and_pre_manifest_midnight_skew(self):
+        from hermes_tmux.state import _combine_started, parse_log
+
+        # Pre-manifest skew across midnight: first_ts=23:59:59, anchor=00:00:01 -> -1 day
+        self.assertEqual(
+            _combine_started("2026-11-27 00:00:01", "23:59:59", is_first=True),
+            "2026-11-26 23:59:59",
+        )
+        # Genuine midnight crossing (>12h): anchor=23:59:58, first_ts=00:00:02 -> +1 day
+        self.assertEqual(
+            _combine_started("2026-11-26 23:59:58", "00:00:02", is_first=True),
+            "2026-11-27 00:00:02",
+        )
+        # Multi-day log crossing midnight twice
+        log_path = self.home / "cache" / "delegation" / "live" / "deleg_multi" / "task-0.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text(
+            "started: 2026-11-25 23:50:00\n"
+            "23:50:00 start    | begin\n"
+            "00:10:00 tool     | -> terminal(ls)\n"
+            "23:55:00 think    | day 2\n"
+            "00:05:00 final    | status=completed duration=87300s\n",
+            encoding="utf-8",
+        )
+        parsed = parse_log(log_path)
+        self.assertEqual(parsed["last_day_offset"], 2)
+        self.assertEqual(parsed["final_day_offset"], 2)
+        manifest = {
+            "delegation_id": "deleg_multi",
+            "started": "2026-11-25 23:50:00",
+            "tasks": [{"index": 0, "goal": "Multi-day", "log": str(log_path), "status": "completed"}],
+        }
+        (log_path.parent / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        w = load_workers(self.home)[0]
+        self.assertEqual(w.started, "2026-11-25 23:50:00")
+        self.assertEqual(w.last_event, "2026-11-27 00:05:00")
+        self.assertEqual(w.completed_at, "2026-11-27 00:05:00")
+
+    def test_utc_manifest_and_db_fallback_and_parent_session_id(self):
+        from datetime import datetime as _dt
+        from hermes_tmux.state import _combine_started, _parse_ts_dt
+
+        utc_str = "2026-11-26T12:00:00Z"
+        local_dt = _parse_ts_dt(utc_str)
+        self.assertIsNotNone(local_dt)
+        assert local_dt is not None
+        self.assertIsNone(local_dt.tzinfo)
+        combined = _combine_started(utc_str, local_dt.strftime("%H:%M:%S"))
+        self.assertEqual(combined, local_dt.strftime("%Y-%m-%d %H:%M:%S"))
+
+        # DB fallback when log_started and manifest.started are absent
+        log_path = self.home / "cache" / "delegation" / "live" / "deleg_dbfb" / "task-0.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("10:00:05 tool     | -> read_file(a)\n", encoding="utf-8")
+        manifest = {
+            "delegation_id": "deleg_dbfb",
+            "tasks": [{"index": 0, "goal": "DB fallback", "log": str(log_path), "status": "completed"}],
+        }
+        (log_path.parent / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        db_path = self.home / "state.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "CREATE TABLE async_delegations ("
+            "delegation_id TEXT PRIMARY KEY, parent_session_id TEXT, state TEXT, "
+            "dispatched_at TEXT, completed_at TEXT, event_json TEXT, result_json TEXT, task_json TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO async_delegations VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("deleg_dbfb", "sess_parent_xyz", "completed", "2026-11-26 10:00:00", "2026-11-26 10:02:00", None, None, None),
+        )
+        conn.commit()
+        conn.close()
+
+        w = load_workers(self.home)[0]
+        self.assertEqual(w.started, "2026-11-26 10:00:05")
+        self.assertEqual(w.completed_at, "2026-11-26 10:02:00")
+        self.assertEqual(w.parent_session_id, "sess_parent_xyz")
+
+
 if __name__ == "__main__":
     unittest.main()

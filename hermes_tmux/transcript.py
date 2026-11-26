@@ -499,6 +499,12 @@ class InputParser:
                 # Bare ESC or Alt+key: skip ESC + following char so Alt-c doesn't misfire.
                 i += 2
                 continue
+            if ch in ("\r", "\n"):
+                if ch == "\r" and i + 1 < n and buf[i + 1] == "\n":
+                    i += 1
+                events.append(("key", "enter"))
+                i += 1
+                continue
             low = ch.lower()
             if low in ("o", "f", "c", "j", "k"):
                 events.append(("key", low))

@@ -200,10 +200,11 @@ class TestSummary(unittest.TestCase):
         self.assertEqual(counts["running"], 1)
         self.assertEqual(counts["stalled"], 1)
 
-    def test_stalled_is_counted_as_attention(self):
+    def test_stalled_counted_separately_from_attention(self):
         groups = {"running": [stalled()], "attention": [failed()], "recent": [done()]}
         counts = summary(groups, NOW)
-        self.assertEqual(counts["attention"], 2)
+        self.assertEqual(counts["stalled"], 1)
+        self.assertEqual(counts["attention"], 1)
         self.assertEqual(counts["recent"] if "recent" in counts else 0, 0)
 
 
@@ -503,6 +504,109 @@ class TestStateLabel(unittest.TestCase):
     def test_finished_worker_never_stalls(self):
         self.assertEqual(self.label(state="done", started=None,
                                     last_event=stamp(NOW - timedelta(hours=5))), "done")
+
+
+class TestVisibilityAudit(unittest.TestCase):
+    def test_future_timestamp_clamping_and_epoch_parsing(self):
+        # Epoch parsing
+        epoch = NOW.timestamp()
+        self.assertEqual(render_mod._parse_dt(epoch), NOW)
+
+        # Minor <=5s skew clamps to 0s ago
+        w_minor = worker(state="completed", started=stamp(NOW - timedelta(minutes=2)),
+                         last_event=stamp(NOW + timedelta(seconds=3)))
+        self.assertEqual(render_mod._ago(w_minor, NOW), "0s ago")
+
+        # Future >5s returns "?" and sorts behind valid recent workers
+        w_future = worker(key="k_fut", state="failed", started=stamp(NOW - timedelta(minutes=2)),
+                          last_event=stamp(NOW + timedelta(hours=1)))
+        w_valid = worker(key="k_val", state="completed", started=stamp(NOW - timedelta(minutes=10)),
+                         last_event=stamp(NOW - timedelta(minutes=5)))
+        self.assertEqual(render_mod._ago(w_future, NOW), "?")
+        groups = render_mod.classify([w_future, w_valid], NOW)
+        self.assertEqual(groups["attention"], [])
+        self.assertEqual([w.key for w in groups["recent"]], ["k_val", "k_fut"])
+
+        # _activity_at prefers completed_at/last_event over started+duration_s
+        w_pref = worker(
+            state="completed",
+            started="2026-11-27 07:43:29",
+            duration_s=152.22,
+            completed_at="2026-11-26 07:51:43",
+            last_event="2026-11-26 07:51:43",
+        )
+        self.assertEqual(render_mod._activity_at(w_pref), datetime(2026, 11, 26, 7, 51, 43))
+
+    def test_phase_and_last_event_rendering_and_stalled_header(self):
+        w_tool = worker(key="p1", state="running", phase="tool", last_call="read_file(a.py)",
+                        last_tool="read_file", last_event=stamp(NOW - timedelta(seconds=25)))
+        w_wait = worker(key="p2", state="running", phase="result", last_call="terminal(ls)",
+                        last_tool="terminal", last_event=stamp(NOW - timedelta(seconds=5)))
+        w_err = worker(key="p3", state="running", phase="result", last_call="terminal(bad)",
+                       last_tool="terminal", error_pending=True, last_event=stamp(NOW - timedelta(seconds=5)))
+        w_think = worker(key="p4", state="running", phase="think", last_tool="patch",
+                         last_event=stamp(NOW - timedelta(seconds=5)))
+        w_resp = worker(key="p5", state="running", phase="assistant", last_tool="patch",
+                        last_event=stamp(NOW - timedelta(seconds=5)))
+        w_start = worker(key="p6", state="running", phase="user", tool_count=0, last_call=None,
+                         last_tool=None, last_event=stamp(NOW - timedelta(seconds=5)))
+        w_stall = stalled(key="p7")
+        out = render([w_tool, w_wait, w_err, w_think, w_resp, w_start, w_stall], width=110, now=NOW)
+        self.assertIn("last 25s", out)
+        self.assertIn("read_file(a.py)", out)
+        self.assertIn("waiting \u00b7 last: terminal", out)
+        self.assertIn("last call failed: terminal(bad)", out)
+        self.assertIn("thinking after patch", out)
+        self.assertIn("responding after patch", out)
+        self.assertIn("starting", out)
+        self.assertIn("6 running", out)
+        self.assertIn("1 stalled", out)
+
+    def test_delegation_trees_and_singletons_flat(self):
+        w1 = worker(delegation_id="deleg_batch01", task_index=1, key="deleg_batch01#1",
+                    state="running", goal="Second task")
+        w0 = worker(delegation_id="deleg_batch01", task_index=0, key="deleg_batch01#0",
+                    state="running", goal="First task")
+        w_solo = worker(delegation_id="deleg_solo01", task_index=0, key="deleg_solo01#0",
+                        state="running", goal="Solo task")
+        out = render([w1, w0, w_solo], width=100, now=NOW)
+        self.assertIn("deleg_batch01 \u00b7 2 tasks", out)
+        self.assertIn("\u251c\u2500", out)
+        self.assertIn("\u2514\u2500", out)
+        self.assertLess(out.index("First task"), out.index("Second task"))
+        self.assertNotIn("deleg_solo01 \u00b7", out)
+
+        out_ascii = render([w1, w0], width=100, now=NOW, ascii_mode=True)
+        self.assertIn("|-", out_ascii)
+        self.assertIn("`-", out_ascii)
+
+    def test_adaptive_layout_and_has_live_and_no_mid_worker_slice(self):
+        workers = [
+            worker(delegation_id=f"deleg_d{i}", task_index=0, key=f"deleg_d{i}#0",
+                   state="running", goal=f"Worker goal {i} " + ("x" * 120))
+            for i in range(8)
+        ]
+        # 160x45 uses WIDE_CONTENT_WIDTH (136)
+        hm_wide: dict = {}
+        out_160 = render(workers[:1], width=160, height=45, now=NOW, hit_map=hm_wide)
+        self.assertTrue(hm_wide["has_live"])
+        self.assertLessEqual(max(len(l) for l in out_160.splitlines()), 160)
+
+        # 100x30 shows _key_label
+        out_100 = render(workers[:2], width=100, height=30, now=NOW)
+        self.assertIn("deleg_d0#0", out_100)
+
+        # 60x20 drops whole worker blocks with "+ N more", never slicing mid-worker
+        hm_tight: dict = {}
+        out_60 = render(workers, width=60, height=20, now=NOW, controls=True, hit_map=hm_tight)
+        lines_60 = out_60.splitlines()
+        self.assertLessEqual(len(lines_60), 20)
+        self.assertIn("+ ", out_60)
+        self.assertIn("more", out_60)
+        # Every visible worker in worker_order has its title line present
+        for k in hm_tight["worker_order"]:
+            idx = k.split("#")[0].replace("deleg_d", "")
+            self.assertIn(f"Worker goal {idx}", out_60)
 
 
 if __name__ == "__main__":

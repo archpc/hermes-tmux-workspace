@@ -64,6 +64,7 @@ _EVENT_RE = re.compile(
 _DURATION_RE = re.compile(r"duration=(?P<value>-?\d+(?:\.\d+)?)s")
 _RESULT_ERROR_RE = re.compile(r"^\S+\s+ERROR\b")
 _SESSION_HEADER_RE = re.compile(r"^session:\s*(?P<sid>\S+)")
+_STARTED_HEADER_RE = re.compile(r"^started:\s*(?P<ts>.+?)\s*$")
 _SUMMARY_MARK = "summary: "
 _TOOL_ARROW = "-> "
 
@@ -132,6 +133,10 @@ def _empty_log() -> Dict[str, Any]:
         "summary": None,
         "first_ts": None,
         "last_ts": None,
+        "log_started": None,
+        "last_day_offset": 0,
+        "final_ts": None,
+        "final_day_offset": 0,
         "has_final": False,
         "error_pending": False,
         "duration_s": None,
@@ -224,15 +229,24 @@ def parse_log(path: Path) -> Dict[str, Any]:
 
     events: List[Dict[str, str]] = []
     session_id: Optional[str] = None
+    log_started: Optional[str] = None
     for line in raw.splitlines():
         if not line.strip():
             continue
         event = _parse_event_line(line)
         if event is None:
-            if not events and session_id is None:
-                sm = _SESSION_HEADER_RE.match(line.strip())
-                if sm is not None:
-                    session_id = sm.group("sid")
+            if not events:
+                stripped = line.strip()
+                if session_id is None:
+                    sm = _SESSION_HEADER_RE.match(stripped)
+                    if sm is not None:
+                        session_id = sm.group("sid")
+                if log_started is None:
+                    stm = _STARTED_HEADER_RE.match(stripped)
+                    if stm is not None:
+                        dt = _parse_ts_dt(stm.group("ts"))
+                        if dt is not None:
+                            log_started = dt.strftime("%Y-%m-%d %H:%M:%S")
             continue
         if session_id is None and event.get("role") == "session":
             tokens = (event.get("text") or "").strip().split()
@@ -241,6 +255,7 @@ def parse_log(path: Path) -> Dict[str, Any]:
         events.append(event)
 
     result["session_id"] = session_id
+    result["log_started"] = log_started
     if not events:
         if len(_LOG_CACHE) >= _STAT_CACHE_MAX and key not in _LOG_CACHE:
             _LOG_CACHE.pop(next(iter(_LOG_CACHE)), None)
@@ -260,8 +275,18 @@ def parse_log(path: Path) -> Dict[str, Any]:
     duration: Optional[float] = None
     has_final = False
     error_pending = False
+    day_offset = 0
+    prev_sec: Optional[int] = None
+    final_ts: Optional[str] = None
+    final_day_offset = 0
 
     for event in events:
+        ts_parts = event["ts"].split(":")
+        sec = int(ts_parts[0]) * 3600 + int(ts_parts[1]) * 60 + int(ts_parts[2])
+        if prev_sec is not None and (prev_sec - sec) > 12 * 3600:
+            day_offset += 1
+        prev_sec = sec
+
         role = event["role"]
         text = event["text"]
         if role == "tool":
@@ -283,6 +308,8 @@ def parse_log(path: Path) -> Dict[str, Any]:
                 error_pending = False
         elif role == "final":
             has_final = True
+            final_ts = event["ts"]
+            final_day_offset = day_offset
             if _SUMMARY_MARK in text:
                 summary = text.split(_SUMMARY_MARK, 1)[1].strip() or None
             match = _DURATION_RE.search(text)
@@ -301,6 +328,9 @@ def parse_log(path: Path) -> Dict[str, Any]:
     result["summary"] = summary
     result["has_final"] = has_final
     result["duration_s"] = duration
+    result["last_day_offset"] = day_offset
+    result["final_ts"] = final_ts
+    result["final_day_offset"] = final_day_offset
     if len(_LOG_CACHE) >= _STAT_CACHE_MAX and key not in _LOG_CACHE:
         _LOG_CACHE.pop(next(iter(_LOG_CACHE)), None)
     _LOG_CACHE[key] = (sig, result)
@@ -682,6 +712,10 @@ class Worker:
     last_message: Optional[str] = None
     #: Child session id from ``manifest.json`` task or ``session:`` log header.
     session_id: Optional[str] = None
+    #: Resolved completion timestamp (local naive) for terminal workers.
+    completed_at: Optional[str] = None
+    #: Parent session id from ``async_delegations``.
+    parent_session_id: Optional[str] = None
 
 
 def _db_row_for_task(
@@ -975,36 +1009,40 @@ def _task_log_path(
 
 
 def _combine_started(
-    manifest_started: Optional[str], first_ts: Optional[str]
+    manifest_started: Optional[Any],
+    first_ts: Optional[str],
+    *,
+    is_first: bool = True,
+    day_offset: int = 0,
 ) -> Optional[str]:
-    """Join the manifest's date with the transcript's time-of-day.
+    """Join an anchor date/datetime with a transcript's ``HH:MM:SS`` time-of-day.
 
-    The transcript only carries ``HH:MM:SS``; the manifest only carries the
-    date the delegation started. Neither alone is a usable timestamp, so when
-    both are present prefer the log's time on the manifest's date. Falls back
-    to whichever one exists.
+    Parses ``manifest_started`` via ``_parse_ts_dt`` (converting aware ISO/Z/epoch
+    timestamps to local naive). Only rolls +1 day when ``combined_dt < anchor_dt``
+    by >12h (genuine midnight crossing), never on small pre-manifest skew. For
+    ``first_ts``, if ``combined_dt > anchor_dt`` by >12h (pre-manifest skew across
+    midnight), rolls -1 day.
     """
+    anchor_dt = manifest_started if isinstance(manifest_started, datetime) else _parse_ts_dt(manifest_started)
     if isinstance(first_ts, str) and re.match(r"^\d{2}:\d{2}:\d{2}$", first_ts):
-        if isinstance(manifest_started, str) and len(manifest_started) >= 10:
-            date_part = manifest_started[:10]
-            if re.match(r"^\d{4}-\d{2}-\d{2}$", date_part):
-                combined = "%s %s" % (date_part, first_ts)
-                # A delegation that runs past midnight logs times that belong to
-                # the NEXT day. Taken on the start date they look ~24 h old, which
-                # would label a healthy worker "stalled". If the event time is
-                # before the start time of day, roll forward one day.
-                start_time = manifest_started[11:19]
-                if re.match(r"^\d{2}:\d{2}:\d{2}$", start_time) and first_ts < start_time:
-                    try:
-                        rolled = datetime.strptime(combined, "%Y-%m-%d %H:%M:%S") \
-                            + timedelta(days=1)
-                        return rolled.strftime("%Y-%m-%d %H:%M:%S")
-                    except ValueError:
-                        return combined
-                return combined
+        if anchor_dt is not None:
+            try:
+                t = datetime.strptime(first_ts, "%H:%M:%S").time()
+                combined_dt = datetime.combine(anchor_dt.date(), t) + timedelta(days=day_offset)
+                if day_offset == 0:
+                    diff = (anchor_dt - combined_dt).total_seconds()
+                    if diff > 12 * 3600:
+                        combined_dt += timedelta(days=1)
+                    elif is_first and -diff > 12 * 3600:
+                        combined_dt -= timedelta(days=1)
+                return combined_dt.strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                pass
         return first_ts
-    if isinstance(manifest_started, str):
-        return manifest_started
+    if anchor_dt is not None:
+        return anchor_dt.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(manifest_started, str) and manifest_started.strip():
+        return manifest_started.strip()
     return None
 
 
@@ -1157,7 +1195,50 @@ def _workers_for_manifest(
 
         summary = log.get("summary")
         duration = log.get("duration_s")
-        started = _combine_started(manifest_started, log.get("first_ts"))
+        db_dispatched = task_db_row.get("dispatched_at") if task_db_row else None
+        anchor_started = None
+        for cand in (log.get("log_started"), manifest_started, db_dispatched):
+            if _parse_ts_dt(cand) is not None:
+                anchor_started = cand
+                break
+        started = _combine_started(anchor_started, log.get("first_ts"), is_first=True)
+        last_event: Optional[str] = None
+        if log.get("last_ts"):
+            base_for_last = started if (log.get("first_ts") and started) else anchor_started
+            last_event = _combine_started(
+                base_for_last,
+                log.get("last_ts"),
+                is_first=False,
+                day_offset=int(log.get("last_day_offset") or 0),
+            )
+        is_terminal = (state or "").lower() not in NON_TERMINAL_DB_STATES
+        completed_at: Optional[str] = None
+        if is_terminal:
+            if log.get("final_ts"):
+                base_for_final = started if (log.get("first_ts") and started) else anchor_started
+                resolved_final = _combine_started(
+                    base_for_final,
+                    log.get("final_ts"),
+                    is_first=False,
+                    day_offset=int(log.get("final_day_offset") or 0),
+                )
+                if _parse_ts_dt(resolved_final) is not None:
+                    completed_at = resolved_final
+            if completed_at is None:
+                comp_dt = _parse_ts_dt(manifest.get("completed"))
+                if comp_dt is None and task_db_row:
+                    comp_dt = _parse_ts_dt(task_db_row.get("completed_at"))
+                if comp_dt is not None:
+                    completed_at = comp_dt.strftime("%Y-%m-%d %H:%M:%S")
+        raw_parent_sid = (
+            (task_db_row.get("parent_session_id") if task_db_row else None)
+            or (base_db_row.get("parent_session_id") if base_db_row else None)
+        )
+        parent_session_id = (
+            raw_parent_sid.strip()
+            if isinstance(raw_parent_sid, str) and raw_parent_sid.strip()
+            else None
+        )
         try:
             tool_count = int(log.get("tool_count") or 0)
         except (TypeError, ValueError):
@@ -1183,11 +1264,13 @@ def _workers_for_manifest(
                 review=review_for(reviews, delegation_id, index),
                 delegation_started=manifest_started,
                 log_path=str(log_path) if (log_path is not None and log_exists) else None,
-                last_event=_combine_started(manifest_started, log.get("last_ts")),
+                last_event=last_event,
                 error_pending=bool(log.get("error_pending")),
                 last_call=log.get("last_call"),
                 last_message=log.get("last_message"),
                 session_id=session_id,
+                completed_at=completed_at,
+                parent_session_id=parent_session_id,
             )
         )
     return workers

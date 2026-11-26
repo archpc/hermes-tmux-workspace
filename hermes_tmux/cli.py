@@ -848,45 +848,28 @@ def cmd_worker(args) -> int:
     return 0
 
 
-def cmd_open(args) -> int:
-    """Open (or focus) the transcript tab of any worker, finished ones included.
+def open_worker_tab(ref: str, home: Optional[Path] = None) -> Tuple[bool, str]:
+    """Open (or focus) the live transcript tmux tab for ``ref``.
 
-    A tab opened this way is the reader's: it stays until they close it.
-    With ``--full``, prints or pages the complete authoritative SessionDB
-    transcript instead of opening a live-log tab.
+    Returns ``(ok, message)``.
     """
-    if getattr(args, "full", False):
-        return cmd_transcript(args)
-    if not gate.enabled():
-        print("hermes-tmux: %s" % gate.disabled_reason())
-        return 0
-    if not tmuxio.in_tmux():
-        print("hermes-tmux: not inside tmux.")
-        return 0
     from . import labels
     from .state import load_workers
-    ref = args.ref.replace("deleg_", "")
-    all_workers = load_workers(limit=-1)
-    matches = [w for w in all_workers
-               if ref in ("%s#%s" % (w.delegation_id[-8:], w.task_index))
-               or ref == w.delegation_id[-8:]]
-    if not matches:
-        print("hermes-tmux: no worker matches %r (ids are in `hermes-tmux status`)" % args.ref)
-        return 1
-    if len({w.key for w in matches}) > 1 and "#" not in ref:
-        matches = [w for w in matches if w.task_index == 0] or matches[:1]
-    worker = matches[0]
+    from .transcript import _match_worker_by_ref
+
+    all_workers = load_workers(home=home, limit=-1)
+    worker = _match_worker_by_ref(ref, all_workers)
+    if worker is None:
+        return False, "no worker matches %r (ids are in `hermes-tmux status`)" % ref
     key = tmuxio.session_key()
     _ensure_state_dir(key)
-    layout = watch.read_layout(key)
+    layout = watch.read_layout(key, home)
     tab = (layout.get("tabs") or {}).get(worker.key)
     if isinstance(tab, dict) and tmuxio.pane_exists(tab.get("pane") or ""):
         tmuxio.select_window(tab.get("window") or "")
-        print("hermes-tmux: focused %s" % worker.key)
-        return 0
+        return True, "focused %s" % worker.key
     if not worker.log_path:
-        print("hermes-tmux: %s has no transcript on disk" % worker.key)
-        return 1
+        return False, "%s has no transcript on disk" % worker.key
     session_id = tmuxio.current_session_id() or ""
     ascii_mode = labels.ascii_only()
     window_id = tmuxio.new_window(
@@ -898,9 +881,8 @@ def cmd_open(args) -> int:
         cwd=str(Path.home()), command=watch.tail_command(worker.log_path), env=_pane_env())
     panes = tmuxio.wait_for_panes(window_id) if window_id else []
     if not panes:
-        print("hermes-tmux: could not open a tab for %s" % worker.key)
-        return 1
-    watch.decorate_window(window_id, ascii_mode=ascii_mode)
+        return False, "could not open a tab for %s" % worker.key
+    watch.decorate_window(window_id, ascii_mode=ascii_mode, home=home)
     if closemark.enabled():
         with _server_lock():
             closemark.install(_close_handler())
@@ -916,10 +898,29 @@ def cmd_open(args) -> int:
         current.setdefault("tabs", {})[worker.key] = record
         (current.get("dismissed") or {}).pop(worker.key, None)
         return current
-    watch.update_layout(key, _apply)
+    watch.update_layout(key, _apply, home)
     tmuxio.select_window(window_id)
-    print("hermes-tmux: opened %s" % worker.key)
-    return 0
+    return True, "opened %s" % worker.key
+
+
+def cmd_open(args) -> int:
+    """Open (or focus) the transcript tab of any worker, finished ones included.
+
+    A tab opened this way is the reader's: it stays until they close it.
+    With ``--full``, prints or pages the complete authoritative SessionDB
+    transcript instead of opening a live-log tab.
+    """
+    if getattr(args, "full", False):
+        return cmd_transcript(args)
+    if not gate.enabled():
+        print("hermes-tmux: %s" % gate.disabled_reason())
+        return 0
+    if not tmuxio.in_tmux():
+        print("hermes-tmux: not inside tmux.")
+        return 0
+    ok, msg = open_worker_tab(args.ref)
+    print("hermes-tmux: %s" % msg)
+    return 0 if ok else 1
 
 
 # --------------------------------------------------------------------------- close mark

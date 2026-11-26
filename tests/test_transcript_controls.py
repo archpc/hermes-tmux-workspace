@@ -69,7 +69,7 @@ def _worker(
 class TestInputParser(unittest.TestCase):
     def test_single_keys_and_arrows(self):
         p = transcript.InputParser()
-        evs = p.feed(b"ofcjkOFC\x1b[A\x1b[B\x1bOA\x1bOB")
+        evs = p.feed(b"ofcjkOFC\r\n\n\x1b[A\x1b[B\x1bOA\x1bOB")
         self.assertEqual(
             evs,
             [
@@ -81,12 +81,21 @@ class TestInputParser(unittest.TestCase):
                 ("key", "o"),
                 ("key", "f"),
                 ("key", "c"),
+                ("key", "enter"),
+                ("key", "enter"),
                 ("key", "up"),
                 ("key", "down"),
                 ("key", "up"),
                 ("key", "down"),
             ],
         )
+
+    def test_settled_at_ignores_future_timestamps(self):
+        now_ts = datetime(2026, 11, 26, 12, 0, 0).timestamp()
+        w_future = _worker(last_event="2026-11-27 12:00:00")
+        w_minor = _worker(last_event="2026-11-26 12:00:03")
+        self.assertIsNone(watch._settled_at(w_future, now=now_ts))
+        self.assertEqual(watch._settled_at(w_minor, now=now_ts), now_ts)
 
     def test_sgr_mouse_click_and_wheel_and_release_ignored(self):
         p = transcript.InputParser()
@@ -167,7 +176,12 @@ class TestRenderInteractiveControls(unittest.TestCase):
             # Selected marker appears on deleg_w002#0
             self.assertTrue(any("\u25b8" in line and "Completed worker" in line for line in plain_lines))
             # Exact hitbox verification for each button
-            expected_labels = {"open": "[o] Open", "finder": "[f] Finder", "copy": "[c] Copy"}
+            if width >= 68:
+                expected_labels = {"tab": "[Enter] Tab", "open": "[o] Open (.md)", "finder": "[f] Finder", "copy": "[c] Copy"}
+            elif width >= 52:
+                expected_labels = {"tab": "[Enter] Tab", "open": "[o] .md", "finder": "[f] Finder", "copy": "[c] Copy"}
+            else:
+                expected_labels = {"tab": "[Enter] Tab", "open": "[o] .md", "finder": "[f] Find", "copy": "[c] Copy"}
             for act, label in expected_labels.items():
                 self.assertIn(act, hm["controls"], f"missing {act} at width={width}")
                 row, c1, c2 = hm["controls"][act]
@@ -191,7 +205,7 @@ class TestRenderInteractiveControls(unittest.TestCase):
         )
         lines = out.splitlines()
         self.assertLessEqual(len(lines), 8)
-        self.assertEqual(set(hm["controls"].keys()), {"open", "finder", "copy"})
+        self.assertEqual(set(hm["controls"].keys()), {"tab", "open", "finder", "copy"})
 
         hm_empty: dict = {}
         out_empty = render.render(
@@ -200,7 +214,8 @@ class TestRenderInteractiveControls(unittest.TestCase):
         )
         empty_lines = out_empty.splitlines()
         self.assertLessEqual(len(empty_lines), 6)
-        self.assertEqual(set(hm_empty["controls"].keys()), {"open", "finder", "copy"})
+        self.assertEqual(set(hm_empty["controls"].keys()), {"tab", "open", "finder", "copy"})
+        self.assertFalse(hm_empty["has_live"])
         self.assertIn("No worker selected", out_empty)
 
 

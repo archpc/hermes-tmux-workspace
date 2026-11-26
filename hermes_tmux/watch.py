@@ -721,10 +721,16 @@ def _windows_in_view(session_id: str) -> set:
     return views
 
 
-def _settled_at(worker) -> Optional[float]:
-    from .render import _activity_at
+def _settled_at(worker, now: Optional[float] = None) -> Optional[float]:
+    from .render import _SKEW_TOLERANCE_S, _activity_at
     activity = _activity_at(worker)
-    return activity.timestamp() if activity is not None else None
+    if activity is None:
+        return None
+    ts = activity.timestamp()
+    now_ts = time.time() if now is None else float(now)
+    if ts > now_ts + _SKEW_TOLERANCE_S:
+        return None
+    return min(ts, now_ts)
 
 
 def reconcile_tabs(key: str, workers: Sequence, home: Optional[Path] = None,
@@ -859,7 +865,7 @@ def reconcile_tabs(key: str, workers: Sequence, home: Optional[Path] = None,
         running = kind in ("run", "stall")
         settled = None
         if not running:
-            settled = _settled_at(worker)
+            settled = _settled_at(worker, now=now)
             # Finished before this workspace existed, or long enough ago that
             # its linger would already be over: history, not a tab.
             if settled is None or settled < created or now - settled > linger:
@@ -987,6 +993,9 @@ def overview_glyph(workers: Sequence, layout: Dict, ascii_mode: bool = False) ->
     if counts["running"]:
         parts.append("#[fg=colour%d]%s%d" % (labels.colour("run"),
                                              labels.glyph("run", ascii_mode), counts["running"]))
+    if counts.get("stalled"):
+        parts.append("#[fg=colour%d]%s%d" % (labels.colour("stall"),
+                                             labels.glyph("stall", ascii_mode), counts["stalled"]))
     if counts["attention"]:
         parts.append("#[fg=colour%d]%s%d" % (labels.colour("fail"),
                                              labels.glyph("fail", ascii_mode), counts["attention"]))
@@ -1400,7 +1409,7 @@ def run_follow(home: Optional[Path] = None, key: Optional[str] = None) -> int:
             coord_up = coordinator_alive(key, home)
             dirs, files = collect_paths(home, include_db=not coord_up)
             watcher.sync([target.parent] + dirs, [target] + files)
-            timeout = _FOLLOW_RUNNING_WAKE_S if "RUNNING" in text else _FOLLOW_WAKE_S
+            timeout = _FOLLOW_RUNNING_WAKE_S if hit_map.get("has_live") else _FOLLOW_WAKE_S
             if status_message and status_until > 0.0:
                 timeout = min(timeout, max(0.1, status_until - time.monotonic()))
             fired = watcher.wait(timeout)
@@ -1424,6 +1433,8 @@ def run_follow(home: Optional[Path] = None, key: Optional[str] = None) -> int:
                             status_message = ""
                             status_error = False
                             status_until = 0.0
+                        elif k == "enter" and pending_action is None:
+                            pending_action = ("tab", selected_key)
                         elif k in ("o", "f", "c") and pending_action is None:
                             pending_action = ({"o": "open", "f": "finder", "c": "copy"}[k], selected_key)
                     elif kind == "wheel":
@@ -1451,6 +1462,12 @@ def run_follow(home: Optional[Path] = None, key: Optional[str] = None) -> int:
                         status_message = "No worker selected"
                         status_error = True
                         status_until = time.monotonic() + 5.0
+                    elif act_name == "tab":
+                        from . import cli as cli_mod
+                        ok, msg = cli_mod.open_worker_tab(act_target, home=home)
+                        status_message = msg
+                        status_error = not ok
+                        status_until = time.monotonic() + 4.0
                     else:
                         busy_msg = "Copying transcript..." if act_name == "copy" else "Exporting transcript..."
                         if pane_id and size is not None:
