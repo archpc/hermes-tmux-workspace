@@ -428,6 +428,13 @@ def collect_paths(
         if candidate.exists():
             files.append(candidate)
 
+    esc_dir = base / "cache" / "escalation"
+    if esc_dir.is_dir():
+        dirs.append(esc_dir)
+        esc_events = esc_dir / "events.jsonl"
+        if esc_events.exists():
+            files.append(esc_events)
+
     for ancestor in (root.parent.parent, root.parent):
         if ancestor.is_dir() and not root.is_dir():
             dirs.append(ancestor)

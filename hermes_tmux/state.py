@@ -113,6 +113,11 @@ def _reviews_path(home: Optional[Path]) -> Path:
     return base / "cache" / "hermes-tmux" / "reviews.json"
 
 
+def _escalation_events_path(home: Optional[Path]) -> Path:
+    base = Path(home).expanduser() if home is not None else hermes_home()
+    return base / "cache" / "escalation" / "events.jsonl"
+
+
 def _db_path(home: Optional[Path]) -> Path:
     base = Path(home).expanduser() if home is not None else hermes_home()
     return base / "state.db"
@@ -1085,6 +1090,7 @@ def load_workers(
                 )
             except Exception:
                 continue
+        workers.extend(load_escalations(home))
     except Exception:
         return []
 
@@ -1274,3 +1280,87 @@ def _workers_for_manifest(
             )
         )
     return workers
+
+
+def load_escalations(home: Optional[Path] = None, *, limit: int = 20) -> List[Worker]:
+    """Read recent semantic escalation events from ``cache/escalation/events.jsonl``."""
+    path = _escalation_events_path(home)
+    if not path.is_file():
+        return []
+    by_id: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            ev = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(ev, dict):
+            continue
+        eid = str(ev.get("escalation_id") or "").strip()
+        if not eid:
+            continue
+        if eid not in by_id:
+            order.append(eid)
+        by_id[eid] = ev
+    if limit > 0 and len(order) > limit:
+        order = order[-limit:]
+    out: List[Worker] = []
+    for eid in order:
+        ev = by_id[eid]
+        reason = str(ev.get("reason") or "escalation").strip()
+        status = str(ev.get("status") or "completed").strip()
+        model = str(ev.get("model") or "").strip() or None
+        q = str(ev.get("question_preview") or "").strip()
+        goal = f"{reason}: {q}" if q else reason
+        outcome = str(ev.get("outcome") or status).strip()
+        tok = ev.get("total_tokens")
+        cost = ev.get("cost_usd")
+        cost_str = f"${cost:.4f}" if isinstance(cost, (int, float)) else "n/a"
+        summary = None
+        if status != "running":
+            tok_part = f"{int(tok)} tok" if isinstance(tok, (int, float)) else "0 tok"
+            summary = f"{outcome} · {tok_part} · {cost_str}"
+        dur = ev.get("duration_s")
+        tpath = ev.get("transcript_path")
+        log_path = str(tpath) if isinstance(tpath, str) and Path(tpath).is_file() else None
+        started_ts = ev.get("started_at")
+        updated_ts = ev.get("updated_at")
+        started_str = datetime.fromtimestamp(float(started_ts)).strftime("%Y-%m-%d %H:%M:%S") if isinstance(started_ts, (int, float)) else None
+        updated_str = datetime.fromtimestamp(float(updated_ts)).strftime("%Y-%m-%d %H:%M:%S") if isinstance(updated_ts, (int, float)) else None
+        out.append(
+            Worker(
+                delegation_id=eid,
+                task_index=0,
+                key=eid,
+                role=f"escalate:{reason}",
+                model=model,
+                goal=goal,
+                state=status,
+                exit_reason=outcome if status != "running" else None,
+                phase="escalation",
+                tool_count=0,
+                last_tool=None,
+                last_error=str(ev.get("error") or "").strip() or None,
+                summary=summary,
+                started=started_str,
+                duration_s=float(dur) if isinstance(dur, (int, float)) else None,
+                review={},
+                delegation_started=started_str,
+                log_path=log_path,
+                last_event=updated_str,
+                error_pending=(status == "error"),
+                last_call=None,
+                last_message=summary,
+                session_id=str(ev.get("session_id") or "").strip() or None,
+                completed_at=updated_str if status != "running" else None,
+                parent_session_id=None,
+            )
+        )
+    return out
