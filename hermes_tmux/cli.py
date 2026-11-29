@@ -25,7 +25,7 @@ from typing import Dict, List, Optional, Tuple
 from . import closemark, env as _env, gate, tmuxio, watch
 
 WORKERS_WINDOW = watch.OVERVIEW_WINDOW
-AUX_ROLES = ("logs", "tests", "debug", "rea", "mail", "testbench")
+AUX_ROLES = ("logs", "tests", "debug", "rea", "mail", "testbench", "processes")
 
 
 def testbench_tab_enabled() -> bool:
@@ -589,6 +589,9 @@ def _aux_command(role: str, shell: str, run: bool = False, *, receipt: Optional[
             "elif command -v testbench >/dev/null 2>&1; then exec testbench tui; "
             "else printf '%s\\n' 'testbench binary not installed yet (expected ~/.local/bin/testbench)'; exec " + shell + "; fi")
 
+    if role == "processes":
+        return str(home), _self_command("processes", "--tui")
+
     # role == "rea": show what is actually installed, then a shell.
     return str(home), (
         "printf '%s\\n' '--- REA ---'; "
@@ -780,6 +783,37 @@ def cmd_aux(args) -> int:
     else:
         print("hermes-tmux: focused %s" % name)
     return 0
+
+
+def cmd_processes(args) -> int:
+    from . import processes as proc_mod
+
+    if getattr(args, "json", False):
+        print(json.dumps(proc_mod.collect_processes(), indent=2))
+        return 0
+    if getattr(args, "once", False):
+        from .transcript import colour_enabled
+        try:
+            width = os.get_terminal_size(sys.stdout.fileno()).columns
+        except (OSError, ValueError, AttributeError):
+            width = 100
+        snap = proc_mod.collect_processes()
+        print(proc_mod.render_processes(
+            snap,
+            width=width,
+            tree=bool(getattr(args, "tree", False)),
+            orphans_only=bool(getattr(args, "orphans", False)),
+            colour=colour_enabled(),
+        ))
+        return 0
+    if getattr(args, "tui", False):
+        return proc_mod.run_processes_view(
+            tree=bool(getattr(args, "tree", False)),
+            orphans_only=bool(getattr(args, "orphans", False)),
+        )
+    args.role = "processes"
+    args.run = False
+    return cmd_aux(args)
 
 
 def cmd_debug_report(args) -> int:
@@ -1375,11 +1409,25 @@ def build_parser() -> argparse.ArgumentParser:
     watchp.set_defaults(func=cmd_watch)
 
     for role in AUX_ROLES:
+        if role == "processes":
+            continue
         aux = sub.add_parser(role, help="open or focus the hx:%s pane" % role)
         if role == "tests":
             aux.add_argument("--run", action="store_true",
                              help="run the suite in this pane and record tests.log")
         aux.set_defaults(func=cmd_aux, role=role)
+
+    procp = sub.add_parser("processes", help="open or focus hx:processes, or print process state")
+    procp.add_argument("--once", action="store_true",
+                       help="render processes once to stdout and exit")
+    procp.add_argument("--json", action="store_true",
+                       help="print process snapshot JSON and exit")
+    procp.add_argument("--tree", action="store_true",
+                       help="render process hierarchy as a tree")
+    procp.add_argument("--orphans", action="store_true",
+                       help="show only orphan processes")
+    procp.add_argument("--tui", action="store_true", help=argparse.SUPPRESS)
+    procp.set_defaults(func=cmd_processes)
 
     runp = sub.add_parser("run", help="build the workspace, then exec the agent")
     runp.add_argument("args", nargs=argparse.REMAINDER)
