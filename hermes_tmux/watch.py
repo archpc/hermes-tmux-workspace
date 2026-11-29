@@ -112,6 +112,36 @@ def lock_path(key: str, home: Optional[Path] = None) -> Path:
     return session_dir(key, home) / "watch.lock"
 
 
+def freebsd_lock_holder(path: Path) -> Optional[int]:
+    """F_GETLK identifies a FreeBSD POSIX lock, not a process merely opening it."""
+    import ctypes
+
+    class Flock(ctypes.Structure):
+        # FreeBSD <sys/fcntl.h>: off_t, off_t, pid_t, short, short, int.
+        _fields_ = [("start", ctypes.c_int64), ("length", ctypes.c_int64),
+                    ("pid", ctypes.c_int32), ("kind", ctypes.c_short),
+                    ("whence", ctypes.c_short), ("sysid", ctypes.c_int)]
+
+    try:
+        with path.open("rb") as handle:
+            query = Flock(0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET, 0)
+            answer = Flock.from_buffer_copy(fcntl.fcntl(handle, fcntl.F_GETLK, bytes(query)))
+    except (OSError, ValueError):
+        return None
+    if answer.kind != fcntl.F_WRLCK or answer.pid <= 1 or answer.sysid:
+        return None
+    return answer.pid
+
+
+def _watch_lock_op(fd: int, operation: int) -> None:
+    # On FreeBSD the two lock types conflict on this inode, so a pre-upgrade
+    # flock watcher still excludes new watchers, but is not safe to signal.
+    if sys.platform.startswith("freebsd"):
+        fcntl.lockf(fd, operation)
+    else:
+        fcntl.flock(fd, operation)
+
+
 def coordinator_alive(key: str, home: Optional[Path] = None) -> bool:
     """True when a coordinator currently holds the advisory flock on ``watch.lock``."""
     lp = lock_path(key, home)
@@ -1093,7 +1123,7 @@ def run_watch(home: Optional[Path] = None, key: Optional[str] = None) -> int:
         # probe cannot cause a newly launched coordinator to exit at startup.
         for attempt in range(5):
             try:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _watch_lock_op(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 locked = True
                 break
             except (OSError, IOError):
@@ -1277,7 +1307,7 @@ def run_watch(home: Optional[Path] = None, key: Optional[str] = None) -> int:
             pass
         if lock_file is not None:
             try:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                _watch_lock_op(lock_file.fileno(), fcntl.LOCK_UN)
                 lock_file.close()
             except (OSError, IOError):
                 pass
