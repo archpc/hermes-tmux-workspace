@@ -145,11 +145,11 @@ class PermanentMailTabTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail("hxmail did not render DEMO/OFFLINE Inbox in %s: %r" % (mail_wid, captured[:400]))
 
-    def test_mail_tab_on_demand_idempotency_no_auto_open_no_respawn_and_down(self):
-        # Seed a live worker BEFORE `up`
+    def test_permanent_mail_tab_startup_order_idempotency_crash_restore_and_down(self):
+        # Seed a live worker BEFORE `up` so we prove `hx:mail` opens BEFORE dynamic worker tabs!
         self._seed_running_worker("deleg_m0000001", "Audit parser bounds")
 
-        # 1. `hermes-tmux up` creates `agents` without auto-opening `hx:mail` or stealing focus
+        # 1. `hermes-tmux up` creates `agents` AND `hx:mail` without stealing focus or renumbering user windows
         r_up = self._cli("up")
         self.assertEqual(r_up.returncode, 0, r_up.stdout + r_up.stderr)
         self.assertEqual(self._active_window_id(), self.user_win, "up stole focus from user window!")
@@ -167,31 +167,22 @@ class PermanentMailTabTests(unittest.TestCase):
         self.assertIn("hermes", by_name)
         self.assertIn("shell", by_name)
         self.assertIn("agents", by_name)
-        self.assertNotIn("hx:mail", by_name, "up must NOT auto-open hx:mail")
+        self.assertIn("hx:mail", by_name)
         worker_wins = [w for w in wins if "Audit parser" in w["name"]]
         self.assertEqual(len(worker_wins), 1, wins)
 
-        # User tab indices preserved
+        # User tab indices preserved, and `hx:mail` sits alongside `agents` BEFORE dynamic worker tabs!
         self.assertEqual(by_name["hermes"]["index"], int(self.user_idx))
         self.assertEqual(by_name["shell"]["index"], int(self.shell_idx))
+        self.assertLess(by_name["agents"]["index"], by_name["hx:mail"]["index"])
+        self.assertLess(by_name["hx:mail"]["index"], worker_wins[0]["index"])
         self.assertEqual(self._active_window_id(), self.user_win)
 
-        # 2. Explicit `hermes-tmux mail` opens and focuses `hx:mail`
-        r_mail_open = self._cli("mail")
-        self.assertEqual(r_mail_open.returncode, 0, r_mail_open.stdout + r_mail_open.stderr)
-        self.assertIn("opened hx:mail", r_mail_open.stdout)
-        by_name = {w["name"]: w for w in self._windows()}
-        self.assertIn("hx:mail", by_name)
         mail_wid = by_name["hx:mail"]["id"]
-        self.assertEqual(self._active_window_id(), mail_wid)
         self._wait_mail_rendered(mail_wid)
         mail_pid = self._pane_pid_of(mail_wid)
 
-        # Return focus to user's `hermes` window
-        self._tmux("select-window", "-t", self.user_win)
-        self.assertEqual(self._active_window_id(), self.user_win)
-
-        # 3. Repeated `up` calls are idempotent: no duplicate window, same hxmail PID, no focus steal
+        # 2. Repeated `up` calls are idempotent: no duplicate window, same hxmail PID, no focus steal
         for _ in range(2):
             r_up2 = self._cli("up")
             self.assertEqual(r_up2.returncode, 0)
@@ -199,16 +190,17 @@ class PermanentMailTabTests(unittest.TestCase):
             self.assertEqual(self._pane_pid_of(mail_wid), mail_pid, "repeated up restarted hxmail!")
             self.assertEqual(self._active_window_id(), self.user_win)
 
-        # 4. Repeated `hermes-tmux mail` reuses and focuses `hx:mail` without restarting hxmail
+        # 3. `hermes-tmux mail` reuses and focuses the permanent `hx:mail` window without restarting hxmail
         r_mail = self._cli("mail")
         self.assertEqual(r_mail.returncode, 0)
         self.assertIn("focused hx:mail", r_mail.stdout)
         self.assertEqual(self._active_window_id(), mail_wid)
         self.assertEqual(self._pane_pid_of(mail_wid), mail_pid)
+        # Return focus to user's `hermes` window
         self._tmux("select-window", "-t", self.user_win)
         self.assertEqual(self._active_window_id(), self.user_win)
 
-        # 5. Closing the worker tab leaves `hx:mail` running; `close` refuses `hx:mail`
+        # 4. Closing the worker tab leaves `hx:mail` running; `close` refuses `hx:mail`
         r_close_worker = self._cli("close", worker_wins[0]["id"])
         self.assertEqual(r_close_worker.returncode, 0)
         self.assertEqual(self._pane_pid_of(mail_wid), mail_pid)
@@ -216,39 +208,35 @@ class PermanentMailTabTests(unittest.TestCase):
         self.assertNotEqual(r_close_mail.returncode, 0)
         self.assertIn("not a worker tab", r_close_mail.stdout)
 
-        # 6. Killing `hxmail` does NOT auto-respawn via coordinator or `up`; explicit `hermes-tmux mail` reopens it
+        # 5. Crash recovery A: kill `hxmail` process so `hx:mail` disappears; `up` restores it without focus steal!
         os.kill(mail_pid, signal.SIGKILL)
         deadline = time.time() + 5.0
         while time.time() < deadline:
             if "hx:mail" not in [w["name"] for w in self._windows()]:
                 break
             time.sleep(0.05)
-        time.sleep(1.5)
-        self.assertNotIn("hx:mail", [w["name"] for w in self._windows()], "coordinator must NOT respawn hx:mail")
-        r_up3 = self._cli("up")
-        self.assertEqual(r_up3.returncode, 0, r_up3.stdout + r_up3.stderr)
-        self.assertNotIn("hx:mail", [w["name"] for w in self._windows()], "up must NOT respawn hx:mail")
-
-        r_reopen = self._cli("mail")
-        self.assertEqual(r_reopen.returncode, 0, r_reopen.stdout + r_reopen.stderr)
+        r_restore = self._cli("up")
+        self.assertEqual(r_restore.returncode, 0, r_restore.stdout + r_restore.stderr)
+        self.assertEqual(self._active_window_id(), self.user_win, "restoring hx:mail stole focus!")
         restored_wins = {w["name"]: w for w in self._windows()}
         self.assertIn("hx:mail", restored_wins)
         restored_wid = restored_wins["hx:mail"]["id"]
         self._wait_mail_rendered(restored_wid)
-        self._tmux("select-window", "-t", self.user_win)
 
-        # 7. Foreign user split inside `hx:mail` survives when `hxmail` crashes and `hermes-tmux mail` rebuilds it
+        # 6. Crash recovery B: foreign user split inside `hx:mail` survives when `hxmail` crashes and is rebuilt
         foreign_pane = self._tmux(
             "split-window", "-d", "-P", "-F", "#{pane_id}", "-t", restored_wid, "sleep 300"
         ).stdout.strip()
+        # Kill only our hxmail pane
         panes_raw = self._tmux("list-panes", "-t", restored_wid, "-F", "#{pane_id}\t#{pane_pid}").stdout.splitlines()
         for line in panes_raw:
             pid_str_id, pid_num = line.split("\t")
             if pid_str_id != foreign_pane:
                 os.kill(int(pid_num), signal.SIGKILL)
         time.sleep(0.3)
-        r_rebuild = self._cli("mail")
+        r_rebuild = self._cli("up")
         self.assertEqual(r_rebuild.returncode, 0)
+        self.assertEqual(self._active_window_id(), self.user_win)
         panes_after = [
             l.strip() for l in self._tmux("list-panes", "-t", restored_wid, "-F", "#{pane_id}").stdout.splitlines()
         ]
@@ -257,7 +245,7 @@ class PermanentMailTabTests(unittest.TestCase):
         # Remove our foreign test split so `down` can close `hx:mail` cleanly
         self._tmux("kill-pane", "-t", foreign_pane)
 
-        # 8. `hermes-tmux down` closes `agents` and `hx:mail`, leaving both user windows at their original indices!
+        # 7. `hermes-tmux down` closes `agents` and `hx:mail`, leaving both user windows at their original indices!
         r_down = self._cli("down")
         self.assertEqual(r_down.returncode, 0, r_down.stdout + r_down.stderr)
         surviving = self._windows()
@@ -265,6 +253,41 @@ class PermanentMailTabTests(unittest.TestCase):
             (int(self.user_idx), self.user_win),
             (int(self.shell_idx), self.shell_win),
         ])
+
+    def test_coordinator_auto_restores_crashed_mail_tab_without_manual_up(self):
+        self._seed_running_worker("deleg_m0000002", "Monitor sync state")
+        self.assertEqual(self._cli("up").returncode, 0)
+        wins0 = {w["name"]: w for w in self._windows()}
+        self.assertIn("hx:mail", wins0)
+        mail_wid0 = wins0["hx:mail"]["id"]
+        mail_idx0 = wins0["hx:mail"]["index"]
+        self._wait_mail_rendered(mail_wid0)
+        mail_pid0 = self._pane_pid_of(mail_wid0)
+
+        # Wait until dynamic worker tab opens so `hx:mail` sits between `agents` and the worker
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if any("Monitor sync" in w["name"] for w in self._windows()):
+                break
+            time.sleep(0.1)
+
+        # Kill `hxmail` (`SIGKILL`) and do NOT call `hermes-tmux up`: coordinator must restore it!
+        os.kill(mail_pid0, signal.SIGKILL)
+        deadline = time.time() + 10.0
+        restored = None
+        while time.time() < deadline:
+            cur = {w["name"]: w for w in self._windows()}
+            cand = cur.get("hx:mail")
+            if cand and cand["id"] != mail_wid0:
+                restored = cand
+                break
+            time.sleep(0.2)
+        self.assertIsNotNone(restored, "coordinator did not restore crashed hx:mail automatically")
+        assert restored is not None
+        self.assertEqual(restored["index"], mail_idx0, "hx:mail did not reclaim its slot beside agents")
+        self.assertEqual(self._active_window_id(), self.user_win, "coordinator auto-restore stole focus!")
+        self._wait_mail_rendered(restored["id"])
+        self.assertEqual(self._cli("down").returncode, 0)
 
 
 if __name__ == "__main__":

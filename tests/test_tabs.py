@@ -481,11 +481,11 @@ class TabsTest(unittest.TestCase):
                              "%s: the tab's recorded pane is not the window's pane" % wkey)
 
     # -- 1 ----------------------------------------------------------------
-    def test_up_with_no_workers_owns_only_the_agents_window(self):
+    def test_up_with_no_workers_owns_only_the_agents_and_mail_windows(self):
         with Sandbox() as box:
             win = self._up(box)
             ours = [w for w in box.windows() if w["ours"]]
-            self.assertEqual([w["name"] for w in ours], ["agents"],
+            self.assertEqual([w["name"] for w in ours], ["agents", "hx:mail"],
                              "up owns unexpected static windows: %r"
                              % [w["name"] for w in ours])
             panes = box.panes_of(win["id"])

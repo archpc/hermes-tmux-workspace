@@ -168,9 +168,8 @@ class PermanentTestBenchTabTests(unittest.TestCase):
             time.sleep(0.1)
 
         by_name = {w["name"]: w for w in wins}
-        for expected in ("hermes", "shell", "agents"):
+        for expected in ("hermes", "shell", "agents", "hx:mail"):
             self.assertIn(expected, by_name, wins)
-        self.assertNotIn("hx:mail", by_name, "up must NOT auto-open hx:mail")
         self.assertNotIn("hx:testbench", by_name, "up must NOT auto-open hx:testbench")
         worker_wins = [w for w in wins if "Verify adapter" in w["name"]]
         self.assertEqual(len(worker_wins), 1, wins)
@@ -266,7 +265,7 @@ class PermanentTestBenchTabTests(unittest.TestCase):
         self.assertEqual(r_up.returncode, 0, r_up.stdout + r_up.stderr)
         names = [w["name"] for w in self._windows()]
         self.assertIn("agents", names)
-        self.assertNotIn("hx:mail", names)
+        self.assertIn("hx:mail", names)
         self.assertNotIn("hx:testbench", names)
 
         # Explicit `hermes-tmux testbench` opens and focuses `hx:testbench` on demand!

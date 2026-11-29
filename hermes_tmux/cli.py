@@ -346,6 +346,11 @@ def _up() -> int:
         current["ascii"] = labels.ascii_only()
         return current
     layout = watch.update_layout(key, _apply)
+    mail_wid, _mail_state = ensure_aux_window(
+        key, session_id, "mail", focus=False, after_window=window_id
+    )
+    if not mail_wid:
+        print("hermes-tmux: warning: could not create hx:mail")
     _start_watcher(key)
     watch.render_and_publish(key, session_label=session_name)
     print("hermes-tmux: workspace ready  (%s)" % window_id)
