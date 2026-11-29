@@ -208,7 +208,7 @@ class Sandbox:
         rc, out = _tmux("new-session", "-d", "-P", "-F", "#{pane_id}",
                         "-s", self.name,
                         "-x", str(self.columns), "-y", str(self.rows),
-                        "-c", str(REPO), "exec /bin/zsh -f")
+                        "-c", str(REPO), "exec /bin/sh")
         if rc != 0:
             raise unittest.SkipTest("cannot create tmux session: %s" % out)
         self.created = True
@@ -228,7 +228,7 @@ class Sandbox:
     def run(self, command: str, timeout: float = 40.0) -> int:
         self.marker_seq += 1
         marker = self.home / ("rc_%d" % self.marker_seq)
-        line = "%s; print -r -- $? > %s" % (command, marker)
+        line = "%s; printf %s $? > %s" % (command, "'%s\\n'", marker)
         _tmux("send-keys", "-t", self.pane_id, "-l", line)
         _tmux("send-keys", "-t", self.pane_id, "Enter")
         if not wait_for(lambda: marker.exists(), timeout=timeout):

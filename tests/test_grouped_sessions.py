@@ -258,7 +258,7 @@ class GroupedSessionTest(unittest.TestCase):
             pid = self._up(box)
             key, anchor = box.key(), _session_id(box.name)
             other = box.name + "_other"
-            rc, pane = _tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", other, "exec /bin/zsh -f")
+            rc, pane = _tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", other, "exec /bin/sh")
             self.assertEqual(rc, 0, pane)
             self.addCleanup(_tmux, "kill-session", "-t", other)
             _tmux("link-window", "-d", "-s", _overviews(box)[0], "-t", other + ":")

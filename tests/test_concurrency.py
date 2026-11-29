@@ -194,7 +194,7 @@ def _spawn(home: Path, tag: str = "") -> Sandbox:
     name = box.name + tag
     rc, out = _tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", name,
                     "-x", str(box.columns), "-y", str(box.rows),
-                    "-c", str(REPO), "exec /bin/zsh -f")
+                    "-c", str(REPO), "exec /bin/sh")
     if rc != 0:
         raise AssertionError("cannot create a second tmux session: %s" % out)
     box.name = name
@@ -218,7 +218,7 @@ def _burn_pane_ids(box: Sandbox, count: int) -> None:
     """
     for index in range(count):
         rc, out = _tmux("new-window", "-d", "-P", "-F", "#{pane_id}",
-                        "-t", box.name, "-n", "burn%d" % index, "exec /bin/zsh -f")
+                        "-t", box.name, "-n", "burn%d" % index, "exec /bin/sh")
         if rc != 0:
             raise AssertionError("could not burn a pane id: %s" % out)
         _tmux("kill-pane", "-t", out.strip().splitlines()[-1].strip())

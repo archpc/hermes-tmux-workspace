@@ -80,7 +80,7 @@ class ServerIdentityTest(unittest.TestCase):
             time.sleep(1.0)
 
             # A new server takes over the socket, with a window the user owns.
-            _tmux("new-session", "-d", "-s", "reborn", "-n", "notes", "exec /bin/zsh -f")
+            _tmux("new-session", "-d", "-s", "reborn", "-n", "notes", "exec /bin/sh")
             self.assertEqual(_tmux("list-sessions")[0], 0, "the replacement server did not start")
             win = _tmux("list-windows", "-t", "reborn", "-F", "#{window_id}")[1].split()[0]
             before = _tmux("list-panes", "-t", win, "-F", "#{pane_id}")[1].split()
@@ -106,7 +106,7 @@ class ForeignWindowGuardTest(unittest.TestCase):
 
             # A window the user owns: no marker, an interactive shell.
             user_win = _tmux("new-window", "-d", "-P", "-F", "#{window_id}",
-                             "-t", box.name, "-n", "notes", "exec /bin/zsh -f")[1].strip()
+                             "-t", box.name, "-n", "notes", "exec /bin/sh")[1].strip()
             self.assertTrue(user_win)
             before_panes = _tmux("list-panes", "-t", user_win, "-F", "#{pane_id}")[1].split()
 
@@ -182,7 +182,7 @@ class MockedCoordinatorTmuxFenceTest(unittest.TestCase):
 
     def test_mocked_coordinator_creates_no_windows_on_the_ambient_server(self) -> None:
         rc, out = self._tmux("-S", str(self.sock), "new-session", "-d", "-s", "live",
-                             "-x", "120", "-y", "36", "exec /bin/zsh -f")
+                             "-x", "120", "-y", "36", "exec /bin/sh")
         if rc != 0:
             raise unittest.SkipTest("cannot create a disposable tmux server: %s" % out)
         pane = self._tmux("-S", str(self.sock), "list-panes", "-t", "live",

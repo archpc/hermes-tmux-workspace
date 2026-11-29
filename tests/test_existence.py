@@ -117,7 +117,7 @@ class SocketTeardownTest(unittest.TestCase):
         # A dedicated socket for this probe: _tmux targets SOCKET, so the probe
         # server is created directly and can be killed without touching the suite.
         subprocess.run([TMUX, "-L", name, "-f", "/dev/null", "new-session", "-d",
-                        "-s", "probe", "exec /bin/zsh -f"], check=True,
+                        "-s", "probe", "exec /bin/sh"], check=True,
                        capture_output=True, timeout=15)
         path = subprocess.run([TMUX, "-L", name, "display-message", "-p",
                                "#{socket_path}"], capture_output=True, text=True,
