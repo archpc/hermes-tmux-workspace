@@ -763,6 +763,14 @@ def _build_inspector_fields(proc: Dict[str, Any], use_ascii: bool) -> List[Tuple
     return fields
 
 
+def _short_release(rel: str) -> str:
+    if not rel:
+        return ""
+    if "/" in rel:
+        return rel.rstrip("/").rsplit("/", 1)[-1] or rel
+    return rel
+
+
 def _format_process_rows(
     proc: Dict[str, Any],
     prefix: str,
@@ -777,121 +785,147 @@ def _format_process_rows(
     g = tui.glyphs(use_ascii)
     tok = _resolve_process_state(proc)
 
-    marker = g.cursor if is_sel else " "
+    if is_sel:
+        lead = tui.sgr(g.cursor, fg=pal.blue, bold=True, enabled=colour) + " "
+    else:
+        lead = "  "
     glyph = tok.glyph(use_ascii)
     state_lbl = tok.label
 
     proc_id = _safe_str(proc.get("id"), "-")
+    stitle = _safe_str(proc.get("session_title"))
+    primary_name = stitle if stitle else proc_id
+
     pid = _as_int(proc.get("pid"))
-    pid_s = f"pid:{pid}" if pid is not None else "pid:-"
-    subsys = _safe_str(proc.get("subsystem"), "-")
-    policy = _safe_str(proc.get("lifecycle_policy"), "-")
-    owner = _safe_str(proc.get("ownership_mode"), "-")
-    health = _safe_str(proc.get("health"), "-")
-    cpu_s = f"cpu:{_fmt_cpu(_as_float(proc.get('cpu_percent')))}"
-    rss_s = f"rss:{_fmt_rss(_as_int(proc.get('rss_bytes')))}"
-    up_s = f"up:{_fmt_uptime(_as_float(proc.get('uptime_s')))}"
+    subsys = _safe_str(proc.get("subsystem"), "")
+    owner = _safe_str(proc.get("ownership_mode"), "")
+    policy = _safe_str(proc.get("lifecycle_policy"), "")
 
     glyph_styled = tui.sgr(glyph, fg=tok.color_index, enabled=colour)
     lbl_styled = tui.sgr(state_lbl, fg=tok.color_index, bold=is_sel, enabled=colour)
-    id_styled = tui.sgr(proc_id, bold=True, enabled=colour)
+    name_styled = tui.sgr(primary_name, bold=True, enabled=colour)
+    prefix_styled = tui.sgr(prefix, fg=pal.dim, enabled=colour) if prefix else ""
 
-    if width < 52:
-        # Very narrow: cursor, prefix, glyph, 4-char state, id (and pid if room)
-        head = f"{marker} {prefix}{glyph_styled} {lbl_styled} {id_styled}"
-        if width >= 44:
-            head += f" {pid_s}"
-        line1 = tui.clip_ansi(head, width, ellipsis=g.ellipsis)
-    elif width < 76:
-        # Medium-narrow: drop cpu/rss/up & health duplicate
-        head = (
-            f"{marker} {prefix}{glyph_styled} {lbl_styled} {id_styled}  "
-            f"{pid_s}  {subsys}/{policy}"
-        )
-        line1 = tui.clip_ansi(head, width, ellipsis=g.ellipsis)
+    left_head = f"{lead}{prefix_styled}{glyph_styled} {lbl_styled} {name_styled}"
+
+    cpu_s = _fmt_cpu(_as_float(proc.get("cpu_percent")))
+    rss_s = _fmt_rss(_as_int(proc.get("rss_bytes")))
+    up_s = _fmt_uptime(_as_float(proc.get("uptime_s")))
+    metric_parts = [m for m in (cpu_s, rss_s, up_s) if m != "-"]
+    sep = f" {g.mid_dot} "
+
+    if width < 60 or not metric_parts:
+        line1 = tui.clip_ansi(left_head, width, ellipsis=g.ellipsis)
     else:
-        head = (
-            f"{marker} {prefix}{glyph_styled} {lbl_styled} {id_styled}  "
-            f"{pid_s}  {subsys}/{policy} ({owner})  "
-            f"{tui.sgr(health, fg=tok.color_index, enabled=colour)}  "
-            f"{cpu_s} {rss_s} {up_s}"
-        )
-        line1 = tui.clip_ansi(head, width, ellipsis=g.ellipsis)
+        metrics_str = sep.join(metric_parts)
+        right_styled = tui.sgr(metrics_str, fg=pal.dim, enabled=colour)
+        line1 = tui.lr_line(left_head, right_styled, width, min_gap=2, ellipsis=g.ellipsis)
 
-    if is_sel and colour:
-        vis_w = tui.visible_width(line1)
-        if vis_w < width:
-            line1 = line1 + (" " * (width - vis_w))
-        line1 = tui.sgr(line1, bg=pal.selected_bg, bold=True, enabled=True)
+    if is_sel:
+        line1 = tui.apply_selected_bg(line1, width=width, color=colour, palette=pal)
+        if not colour:
+            line1 = line1.rstrip()
 
     out = [line1]
-    if compact and width < 52:
+    if width < 60:
         return out
 
-    details: List[str] = []
-    stitle = _safe_str(proc.get("session_title"))
-    if stitle:
-        details.append(f"sess:{stitle}")
+    # Line 2: quiet mid-dot-separated metadata, ALWAYS dim 244 when colour=True
+    # (except semantic amber/red alert tokens).
+    meta_items: List[Tuple[str, Optional[int], bool]] = []
+    if subsys and subsys != "unknown":
+        meta_items.append((subsys, pal.dim, False))
+    if owner and owner != "unknown":
+        meta_items.append((owner, pal.dim, False))
+    elif policy and policy != "unknown":
+        meta_items.append((policy, pal.dim, False))
+    if pid is not None:
+        meta_items.append((f"pid {pid}", pal.dim, False))
+    if stitle and proc_id and proc_id != "-" and proc_id != stitle:
+        meta_items.append((proc_id, pal.dim, False))
 
     worker = _safe_str(proc.get("worker"))
     obj_st = _safe_str(proc.get("objective_status"))
-    if worker or obj_st:
-        w_txt = f"worker:{worker or '-'}"
-        if obj_st:
-            w_txt += f" obj:{obj_st}"
+    if worker and worker not in ("idle", "running", "stopped"):
+        w_txt = worker + (f" ({obj_st})" if obj_st else "")
         if proc.get("outcome_uncertain"):
             w_txt += " (uncertain)"
-        details.append(w_txt)
+        meta_items.append((w_txt, pal.dim, False))
+    elif proc.get("outcome_uncertain"):
+        meta_items.append(("uncertain", pal.dim, False))
 
-    cb = _safe_str(proc.get("circuit_state"))
-    budget = _as_int(proc.get("restart_budget_remaining"))
-    if cb or budget is not None:
-        cb_txt = f"cb:{cb or '-'}"
-        if budget is not None:
-            cb_txt += f" budget:{budget}"
-        details.append(cb_txt)
-
-    res_rel = _safe_str(proc.get("resolved_release"))
-    inst_rel = _safe_str(proc.get("installed_release"))
+    res_rel = _short_release(_safe_str(proc.get("resolved_release")))
+    inst_rel = _short_release(_safe_str(proc.get("installed_release")))
     if proc.get("release_drift"):
-        details.append(
-            tui.sgr(f"DRIFT run={res_rel or '?'} inst={inst_rel or '?'}", fg=pal.amber, enabled=colour)
-        )
+        rel_txt = f"DRIFT {res_rel or '?'}->{inst_rel or '?'}" if (res_rel or inst_rel) else "DRIFT"
+        meta_items.append((rel_txt, pal.amber, False))
     elif res_rel or inst_rel:
-        details.append(f"rel:{res_rel or inst_rel}")
+        meta_items.append((res_rel or inst_rel, pal.dim, False))
 
     if proc.get("orphan"):
-        details.append(tui.sgr("ORPHAN", fg=pal.amber, bold=True, enabled=colour))
+        meta_items.append(("ORPHAN", pal.amber, True))
     if proc.get("stale"):
         sr = _safe_str(proc.get("stale_reason"))
-        details.append(tui.sgr(f"STALE({sr})" if sr else "STALE", fg=pal.amber, enabled=colour))
+        meta_items.append((f"STALE({sr})" if sr else "STALE", pal.amber, False))
     fail_r = _safe_str(proc.get("failure_reason"))
     if fail_r:
-        details.append(tui.sgr(f"err:{fail_r}", fg=pal.red, enabled=colour))
+        meta_items.append((f"FAIL({fail_r})", pal.red, False))
 
-    if details:
+    if meta_items:
         indent = "    " + (" " * tui.cell_width(prefix))
         indent_w = tui.cell_width(indent)
-        cur_parts: List[str] = []
+        sep_w = tui.cell_width(sep)
+        sep_styled = tui.sgr(sep, fg=pal.dim, enabled=colour)
+        cur_segs: List[str] = []
         cur_w = indent_w
-        for item in details:
-            item_w = tui.visible_width(item)
-            sep_w = 2 if cur_parts else 0
-            if cur_parts and cur_w + sep_w + item_w > width:
-                joined = "  ".join(cur_parts)
-                line2 = indent + (tui.sgr(joined, fg=pal.dim, enabled=colour) if not colour else joined)
+        for text, fg_col, is_bold in meta_items:
+            styled_item = tui.sgr(text, fg=fg_col, bold=is_bold, enabled=colour)
+            item_w = tui.cell_width(text)
+            need_sep = sep_w if cur_segs else 0
+            if cur_segs and cur_w + need_sep + item_w > width:
+                line2 = indent + sep_styled.join(cur_segs)
                 out.append(tui.clip_ansi(line2, width, ellipsis=g.ellipsis))
-                cur_parts = [item]
+                cur_segs = [styled_item]
                 cur_w = indent_w + item_w
             else:
-                cur_parts.append(item)
-                cur_w += sep_w + item_w
-        if cur_parts:
-            joined = "  ".join(cur_parts)
-            line2 = indent + (tui.sgr(joined, fg=pal.dim, enabled=colour) if not colour else joined)
+                cur_segs.append(styled_item)
+                cur_w += need_sep + item_w
+        if cur_segs:
+            line2 = indent + sep_styled.join(cur_segs)
             out.append(tui.clip_ansi(line2, width, ellipsis=g.ellipsis))
 
     return out
+
+
+def _build_title_summary(summary: Dict[str, Any], *, mid_dot: str) -> str:
+    sep = f" {mid_dot} "
+    parts: List[str] = []
+    alive = int(summary.get("alive", 0) or 0)
+    starting = int(summary.get("starting", 0) or 0)
+    draining = int(summary.get("draining", 0) or 0)
+    orphans = int(summary.get("orphans", 0) or 0)
+    stale = int(summary.get("stale", 0) or 0)
+    unhealthy = int(summary.get("unhealthy", 0) or 0)
+    drift = int(summary.get("release_drift", 0) or 0)
+    exited = int(summary.get("exited", 0) or 0)
+
+    if alive or not any((starting, draining, orphans, stale, unhealthy, drift, exited)):
+        parts.append(f"{alive} running")
+    if starting:
+        parts.append(f"{starting} starting")
+    if draining:
+        parts.append(f"{draining} draining")
+    if orphans:
+        parts.append(f"{orphans} orphan" + ("s" if orphans != 1 else ""))
+    if stale:
+        parts.append(f"{stale} stale")
+    if unhealthy:
+        parts.append(f"{unhealthy} unhealthy")
+    if drift:
+        parts.append(f"{drift} drift")
+    if exited:
+        parts.append(f"{exited} exited")
+    return sep.join(parts)
 
 
 def render_processes(
@@ -939,102 +973,94 @@ def render_processes(
     else:
         sel = -1
 
-    # Band 1: Header (title_bar + summary)
+    # Band 1: Title bar (strictly 1 line)
     host = _safe_str(snapshot.get("host"), socket.gethostname())
-    hh = _safe_str(snapshot.get("hermes_home"), "")
-    modes: List[str] = []
+    sub_parts: List[str] = [host] if host else []
     if tree:
-        modes.append("TREE")
+        sub_parts.append("tree")
     if orphans_only:
-        modes.append("ORPHANS")
+        sub_parts.append("orphans")
     if hide_exited:
-        modes.append("NO-EXIT")
+        sub_parts.append("no-exit")
     if filter_text:
-        modes.append(f"/{_safe_str(filter_text)}")
+        sub_parts.append(f"/{_safe_str(filter_text)}")
     if snapshot.get("fallback"):
-        modes.append("FALLBACK")
-    mode_tag = (" [" + ",".join(modes) + "]") if modes else ""
-    right_meta = f"{host}" + (f"  {hh}" if hh else "") + mode_tag
+        sub_parts.append("fallback")
+    subtitle = f" {g.mid_dot} ".join(sub_parts)
+    right_summary = _build_title_summary(summary, mid_dot=g.mid_dot)
     top_line = tui.title_bar(
         "HERMES PROCESSES",
-        right_meta,
+        right_summary,
+        subtitle=subtitle,
         width=w,
         color=colour,
         ascii_mode=use_ascii,
     )
+    header_lines = [top_line]
 
-    sum_parts = [
-        f"total:{summary.get('total', 0)}",
-        tui.sgr(f"alive:{summary.get('alive', 0)}", fg=pal.green, enabled=colour),
-        tui.sgr(f"orphans:{summary.get('orphans', 0)}", fg=pal.amber if summary.get("orphans") else pal.dim, enabled=colour),
-        tui.sgr(f"stale:{summary.get('stale', 0)}", fg=pal.amber if summary.get("stale") else pal.dim, enabled=colour),
-        tui.sgr(f"unhealthy:{summary.get('unhealthy', 0)}", fg=pal.red if summary.get("unhealthy") else pal.dim, enabled=colour),
-        tui.sgr(f"drift:{summary.get('release_drift', 0)}", fg=pal.amber if summary.get("release_drift") else pal.dim, enabled=colour),
+    # Band 3 & 4: Reserved Footer (hints_bar + 1-line minibuffer/confirm/notice)
+    hint_pairs = [
+        ("j/k", "select"),
+        ("/", "filter"),
+        ("t", "tree"),
+        ("o", "orphans"),
+        ("e", "exited"),
+        ("i", "inspect"),
+        ("s", "stop"),
+        ("R", "restart"),
+        ("x", "reap"),
+        ("?", "help"),
+        ("q", "quit"),
     ]
-    if summary.get("exited"):
-        sum_parts.append(tui.sgr(f"exited:{summary.get('exited', 0)}", fg=pal.dim, enabled=colour))
-    if summary.get("starting"):
-        sum_parts.append(tui.sgr(f"starting:{summary.get('starting', 0)}", fg=pal.blue, enabled=colour))
-    if summary.get("draining"):
-        sum_parts.append(tui.sgr(f"draining:{summary.get('draining', 0)}", fg=pal.amber, enabled=colour))
-    sum_line = tui.clip_ansi("  ".join(sum_parts), w, ellipsis=g.ellipsis)
-    rule_line = tui.section_header("Processes" if not procs_ordered else f"Processes ({len(procs_ordered)})", width=w, color=colour, ascii_mode=use_ascii)
-    header_lines = [top_line, sum_line, rule_line]
+    pos_str = f"{sel + 1}/{len(procs_ordered)}" if (procs_ordered and sel >= 0) else ""
 
-    # Band 3 & 4: Footer (confirm/status + hints_bar + minibuffer_bar)
-    footer_lines: List[str] = []
     if confirm_prompt:
-        footer_lines.append(
-            tui.render_confirm_bar(
-                confirm_prompt,
-                width=w,
-                yes_label="y",
-                no_label="N",
-                color=colour,
-                ascii_mode=use_ascii,
-            )
+        minibuffer_line = tui.render_confirm_bar(
+            confirm_prompt,
+            width=w,
+            yes_label="y",
+            no_label="N",
+            color=colour,
+            ascii_mode=use_ascii,
         )
-    if status_message:
+    elif filter_active or filter_text:
+        minibuffer_line = tui.minibuffer_bar(
+            "/",
+            filter_text,
+            width=w,
+            color=colour,
+            ascii_mode=use_ascii,
+            cursor=filter_active,
+        )
+    elif status_message:
         safe_status = tui.draw_safe(status_message, multiline=True)
+        first_line = (safe_status.splitlines() or [""])[0]
         kind = "error" if status_error else "success"
-        for sline in safe_status.splitlines()[:4]:
-            footer_lines.append(
-                tui.render_notice(sline, width=w, kind=kind, color=colour, ascii_mode=use_ascii)
-            )
-    if controls:
-        footer_lines.append(
-            tui.hints_bar(
-                [
-                    ("j/k", "select"),
-                    ("/", "filter"),
-                    ("t", "tree"),
-                    ("o", "orphans"),
-                    ("e", "exited"),
-                    ("i/Enter", "inspect"),
-                    ("s", "stop"),
-                    ("R", "restart"),
-                    ("x", "reap"),
-                    ("?", "help"),
-                    ("q", "quit"),
-                ],
-                w,
-                color=colour,
-                ascii_mode=use_ascii,
-            )
+        icon = g.cross if status_error else g.check
+        minibuffer_line = tui.render_notice(
+            f"{icon} {first_line}",
+            width=w,
+            kind=kind,
+            color=colour,
+            ascii_mode=use_ascii,
         )
-    if filter_active or filter_text:
-        footer_lines.append(
-            tui.minibuffer_bar(
-                "/",
-                filter_text,
-                width=w,
-                color=colour,
-                ascii_mode=use_ascii,
-                cursor=filter_active,
-            )
-        )
+    else:
+        minibuffer_line = ""
 
-    # Compute body budget
+    if controls:
+        hints_line = tui.hints_bar(
+            hint_pairs,
+            width=w,
+            right=pos_str,
+            clickable=False,
+            color=colour,
+            ascii_mode=use_ascii,
+        )
+        footer_lines = [hints_line, minibuffer_line]
+    else:
+        footer_lines = [minibuffer_line] if minibuffer_line else []
+
+    # Compute body budget (h - 3 when controls=True)
     body_budget: Optional[int] = None
     if height is not None and height > 0:
         body_budget = max(1, int(height) - len(header_lines) - len(footer_lines))
@@ -1051,12 +1077,23 @@ def render_processes(
             ascii_mode=use_ascii,
         )
     elif inspect_text:
-        safe_inspect = tui.draw_safe(inspect_text, multiline=True)
-        raw_inspect_lines = [
-            tui.sgr("INSPECT (Esc/i/q/Enter to close, j/k to scroll)", fg=pal.blue, bold=True, enabled=colour)
+        inspect_header = [
+            "",
+            tui.sgr(
+                "  INSPECT (Esc/i/q/Enter to close, j/k to scroll)",
+                fg=pal.blue,
+                bold=True,
+                enabled=colour,
+            ),
         ]
-        for raw_line in safe_inspect.splitlines():
-            raw_inspect_lines.append("  " + raw_line)
+        sheet_lines = tui.render_prose_sheet(
+            inspect_text.splitlines(),
+            width=w,
+            max_measure=90,
+            color=colour,
+            ascii_mode=use_ascii,
+        )
+        raw_inspect_lines = inspect_header + sheet_lines
         if body_budget is not None:
             start = max(0, min(int(inspect_offset), max(0, len(raw_inspect_lines) - body_budget)))
             body_lines = raw_inspect_lines[start : start + body_budget]
@@ -1065,7 +1102,7 @@ def render_processes(
     elif not procs_ordered:
         empty_msg = "No matching processes." if filter_text else ("No orphan processes." if orphans_only else "No processes reported.")
         hint_msg = "Press Esc to clear filter." if filter_text else "Press r to refresh."
-        body_lines = tui.render_empty_state(
+        body_lines = [""] + tui.render_empty_state(
             empty_msg,
             width=w,
             hint=hint_msg,
@@ -1081,23 +1118,16 @@ def render_processes(
             left_w = w
             right_w = 0
 
-        # Viewport slicing: only format visible rows
-        if body_budget is not None:
-            # Estimate 2 lines per process; conservatively slice around selected_idx
-            rows_per_screen = max(1, body_budget // 2)
-            vp = viewport if viewport is not None else tui.ViewportState()
-            vp.total = len(procs_ordered)
-            vp.selected = max(0, sel)
-            vp.height = rows_per_screen
-            vp.scroll_into_view()
-            start_idx, end_idx = vp.visible_slice()
+        sec_header = tui.section_header("PROCESSES", width=left_w, color=colour, ascii_mode=use_ascii)
+        if body_budget is not None and body_budget <= 1:
+            sec_lines: List[str] = []
+        elif body_budget is not None and body_budget == 2:
+            sec_lines = [sec_header]
         else:
-            start_idx, end_idx = 0, len(procs_ordered)
+            sec_lines = ["", sec_header]
 
-        left_lines: List[str] = []
-        for idx in range(start_idx, end_idx):
-            proc, raw_prefix = procs_ordered[idx]
-            row_lines = _format_process_rows(
+        row_blocks: List[List[str]] = [
+            _format_process_rows(
                 proc,
                 raw_prefix,
                 width=left_w,
@@ -1106,12 +1136,49 @@ def render_processes(
                 use_ascii=use_ascii,
                 compact=use_split,
             )
-            left_lines.extend(row_lines)
+            for idx, (proc, raw_prefix) in enumerate(procs_ordered)
+        ]
+
+        if body_budget is not None:
+            avail_h = max(1, body_budget - len(sec_lines))
+            vp = viewport if viewport is not None else tui.ViewportState()
+            vp.total = len(row_blocks)
+            vp.selected = max(0, sel)
+            offset = max(0, min(vp.offset, len(row_blocks) - 1))
+            if vp.selected < offset:
+                offset = vp.selected
+
+            def _fit_end(start_i: int) -> int:
+                used_h = 0
+                i = start_i
+                while i < len(row_blocks):
+                    bh = len(row_blocks[i])
+                    if i > start_i and used_h + bh > avail_h:
+                        break
+                    used_h += bh
+                    i += 1
+                    if used_h >= avail_h:
+                        break
+                return i
+
+            end_idx = _fit_end(offset)
+            while vp.selected >= end_idx and offset < vp.selected:
+                offset += 1
+                end_idx = _fit_end(offset)
+            vp.offset = offset
+            vp.height = max(1, end_idx - offset)
+            start_idx = offset
+        else:
+            start_idx, end_idx = 0, len(row_blocks)
+
+        left_lines: List[str] = list(sec_lines)
+        for idx in range(start_idx, end_idx):
+            left_lines.extend(row_blocks[idx])
 
         if use_split and sel >= 0:
             sel_proc = procs_ordered[sel][0]
             insp_fields = _build_inspector_fields(sel_proc, use_ascii)
-            right_lines = tui.render_inspector(
+            right_lines = [""] + tui.render_inspector(
                 insp_fields,
                 width=right_w,
                 title=f"Inspector: {_safe_str(sel_proc.get('id'), '-')}",
@@ -1143,7 +1210,7 @@ def render_processes(
         ascii_mode=use_ascii,
     )
     if not colour:
-        return "\n".join(ln.rstrip() for ln in frame.splitlines())
+        return "\n".join(ln.rstrip() for ln in frame.split("\n"))
     return frame
 
 
@@ -1190,10 +1257,18 @@ class ProcessInputParser:
     """Case-preserving incremental parser wrapping ``hermes_tmux.tui.InputParser``."""
 
     def __init__(self) -> None:
-        self._parser = tui.InputParser(mouse=False, esc_timeout_s=0.05)
+        self._parser = tui.InputParser(mouse=True, esc_timeout_s=0.05)
 
     def feed(self, data: bytes) -> List[str]:
-        return [ev.key for ev in self._parser.feed(data)]
+        out: List[str] = []
+        for ev in self._parser.feed(data):
+            if ev.key == "wheel_up":
+                out.append("k")
+            elif ev.key == "wheel_down":
+                out.append("j")
+            else:
+                out.append(ev.key)
+        return out
 
     def flush(self, *, force: bool = False) -> List[str]:
         return [ev.key for ev in self._parser.flush(force=force)]
@@ -1416,7 +1491,7 @@ class ProcessesController:
                 self.pending_confirm = (
                     "stop",
                     proc["id"],
-                    f"Stop {proc['id']} (pid={pid}) via `hermes stop`? [y/N]",
+                    f"Stop {proc['id']} (pid={pid}) via `hermes stop`?",
                 )
         elif key == "R":
             proc = self.selected_process()
@@ -1428,7 +1503,7 @@ class ProcessesController:
                 self.pending_confirm = (
                     "restart",
                     proc["id"],
-                    f"Restart {proc['id']} (pid={pid}) via `hermes restart`? [y/N]",
+                    f"Restart {proc['id']} (pid={pid}) via `hermes restart`?",
                 )
         elif key == "x":
             ok, dry_msg = run_hermes_action(
@@ -1444,7 +1519,7 @@ class ProcessesController:
                 self.pending_confirm = (
                     "reap",
                     None,
-                    "Apply reap (`hermes reap --apply`)? [y/N]",
+                    "Apply reap (`hermes reap --apply`)?",
                 )
         elif key == "q":
             self.quit_requested = True
@@ -1544,7 +1619,7 @@ def run_processes_view(
     last_refresh = time.monotonic()
 
     try:
-        with tui.TerminalSession(mouse=False, hide_cursor=True, alt_screen=False) as term:
+        with tui.TerminalSession(mouse=True, hide_cursor=True, alt_screen=False) as term:
             while not ctrl.quit_requested:
                 if pane_id and not tmuxio.pane_exists(pane_id):
                     return 0

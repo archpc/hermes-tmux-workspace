@@ -157,9 +157,11 @@ Normative keywords (`MUST`, `MUST NOT`, `SHOULD`, `MAY`) follow RFC 2119. Each s
 
 ## 9. Incremental Adoption Plan
 
+`hxmail` and `hx:agents` are the primary visual and interaction references for the ecosystem. `hx:processes`, `testbench`, and future `hx:*` applications migrate toward their reconciled standard (`docs/TUI-DESIGN-SYSTEM.md`, `contracts/tui-tokens.v1.json`) without regressing mature `hxmail` or `hx:agents` workflows.
+
 1. **Phase 1 — Contracts & Naming (Current)**: Land `ECOSYSTEM-STANDARD.md`, `TUI-DESIGN-SYSTEM.md`, `contracts/tui-tokens.v1.json`, and `contracts/apps-registry.v1.json`. Audit all `hx:*` window names and `AUX_ROLES`.
 2. **Phase 2 — Token & CLI Conformance**:
-   - `hermes_tmux`: Load/verify token parity across `render.py`, `processes.py`, `labels.py`; drive `_aux_command` metadata from `apps-registry.v1.json`.
-   - `hxmail` (Rust/ratatui): Map palette constants and state glyphs to `tui-tokens.v1.json`.
+   - `hermes_tmux`: Preserve `hx:agents` (`render.py`, `watch.py`) as a primary reference while migrating `hx:processes` (`processes.py`) and shared `tui` helpers onto `tui-tokens.v1.json`; drive `_aux_command` metadata from `apps-registry.v1.json`.
+   - `hxmail` (Rust/ratatui): Preserve mature `hxmail` (`render.rs`, `app.rs`) ergonomics while keeping palette constants and state glyphs aligned with `tui-tokens.v1.json`.
    - `testbench`: Adopt 4-band layout, state vocabulary, and `--json` schema versioning.
 3. **Phase 3 — Cross-Repo Regression & Verification**: Add TestBench visual/layout regression assertions against `tui-tokens.v1.json` (Unicode + ASCII + `NO_COLOR` + narrow/wide widths) and run cross-platform smoke checks on macOS (`Honk`) and FreeBSD (`L590`).

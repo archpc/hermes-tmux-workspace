@@ -217,16 +217,20 @@ class TestRenderProcesses(unittest.TestCase):
         out = processes.render_processes(snap, width=100, tree=False, orphans_only=False, selected_idx=0, colour=False)
 
         for expected in (
-            "total:3", "alive:2", "orphans:1", "stale:1", "unhealthy:1", "drift:1",
-            "gw-main", "pid:1001", "gateway/supervised (managed)", "healthy",
-            "cpu:2.5%", "rss:128M", "up:1h02m",
-            "DRIFT run=v2026.11.1 inst=v2026.11.2",
-            "worker:idle obj:active", "cb:closed budget:3",
-            "wrk-alpha", "worker:running obj:in_progress (uncertain)",
-            "orp-99", "ORPHAN", "STALE(heartbeat_timeout)", "err:exit_137",
-            "cb:open budget:0",
+            "HERMES PROCESSES · macbook.local",
+            "2 running · 1 orphan · 1 stale · 1 unhealthy · 1 drift",
+            "  PROCESSES",
+            "gw-main", "RUN ", "2.5% · 128M · 1h02m",
+            "gateway · managed · pid 1001 · DRIFT v2026.11.1->v2026.11.2",
+            "wrk-alpha", "18.4% · 64M · 1m",
+            "delegation · managed · pid 1002 · uncertain · v2026.11.2",
+            "orp-99", "ORPH", "0.0% · 1M · 1d00h",
+            "ORPHAN", "STALE(heartbeat_timeout)", "FAIL(exit_137)",
         ):
             self.assertIn(expected, out)
+
+        for forbidden in ("total:3", "pid:1001", "cpu:2.5%", "────"):
+            self.assertNotIn(forbidden, out)
 
         for line in out.splitlines():
             self.assertEqual(line, line.rstrip(), f"Trailing whitespace on {line!r}")
@@ -235,13 +239,13 @@ class TestRenderProcesses(unittest.TestCase):
     def test_render_tree_and_orphans_and_colour(self):
         snap = _sample_snapshot()
         tree_out = processes.render_processes(snap, width=100, tree=True, colour=False, ascii_mode=False)
-        self.assertIn("[TREE]", tree_out)
+        self.assertIn("macbook.local · tree", tree_out)
         self.assertIn("└─ ", tree_out)
         # wrk-alpha (ppid 1001) should appear right after gw-main (pid 1001)
         self.assertLess(tree_out.index("gw-main"), tree_out.index("wrk-alpha"))
 
         orphan_out = processes.render_processes(snap, width=100, orphans_only=True, colour=False)
-        self.assertIn("[ORPHANS]", orphan_out)
+        self.assertIn("macbook.local · orphans", orphan_out)
         self.assertIn("orp-99", orphan_out)
         self.assertNotIn("gw-main", orphan_out)
         self.assertNotIn("wrk-alpha", orphan_out)
@@ -372,7 +376,7 @@ class TestProcessesCLI(unittest.TestCase):
         self.assertEqual(rc2, 0)
         out2 = buf2.getvalue()
         self.assertIn("HERMES PROCESSES", out2)
-        self.assertIn("[TREE,ORPHANS]", out2)
+        self.assertIn("macbook.local · tree", out2)
         self.assertIn("orp-99", out2)
         self.assertNotIn("gw-main", out2)
 

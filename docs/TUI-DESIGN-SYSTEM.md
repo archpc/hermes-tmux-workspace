@@ -1,6 +1,7 @@
 # Hermes Ecosystem TUI Design System (v1.0)
 
 Status: Canonical Cross-Language Design Contract
+Primary References: `hxmail` (`crates/hxmail/src/render.rs`, `app.rs`) and `hx:agents` (`hermes_tmux/render.py`, `watch.py`). Consumers (e.g. `hx:processes`, `testbench`) migrate toward these standards, not the reverse.
 Implementations: Python (`hermes_tmux.tui`), Rust (`ratatui` / `hxmail`), and `testbench`.
 Machine-Readable Tokens: `contracts/tui-tokens.v1.json`.
 Governing Standard: `~/.hermes/DESIGN.md` (operational tools read as instruments).
@@ -62,6 +63,8 @@ Note: `draining` and `stale` share ASCII `~` and color `amber`, so the 4-char la
 | `tree_last` | `└─ ` | `\- ` | Final tree branch |
 | `tree_pipe` | `│  ` | `\|  ` | Tree continuation indent |
 | `ok` | `✓` | `+` | Verified / passed check |
+| `input_cursor` | `▏` | `\|` | Minibuffer / text input cursor |
+| `mid_dot` | `·` | `\|` | Quiet metadata & header separator |
 
 ---
 
@@ -69,18 +72,24 @@ Note: `draining` and `stale` share ASCII `~` and color `amber`, so the 4-char la
 
 All ecosystem TUIs use a **borderless 4-band vertical stack** (no outer box-drawing frame, saving 2 columns and 2 rows):
 
-1. **`title` band** (1–2 lines): View name, active profile/scope, and right-aligned live summary counters (e.g., `3 running  1 stale  0 unhealthy`). Separated from body by whitespace or a single `hrule` (`240`).
+1. **`title` band** (`title_lines: 1`, strictly 1 line): Single `lr_line` with bold uppercase view name + optional ` · subtitle` in `dim` (`244`) on the left, and ` · `-separated live summary counters/status on the right (e.g., `3 running · 1 stale · 0 unhealthy`). **MUST NOT** use a multi-line header or a horizontal rule below the header.
 2. **`body` band** (flexible height): Primary operational content (table, list, tree, or master-detail split). Scrollable; preserves scroll offset across background refreshes.
-3. **`hints` band** (1 line): Discoverable keybindings for the current mode, quiet (`dim` 244), ordered by frequency.
-4. **`minibuffer` band** (1 line): Transient status feedback, search/filter input (`/`), or destructive `y/N` confirmation prompt (`amber` 214, bold). Never shifts the `body` height when idle (reserve the line).
+   - **Section headers**: Preceded by 1 blank line, indented uppercase label in `dim` (`244`, non-bold), with **NO** trailing `(N)` count and **NO** `────` horizontal rule.
+3. **`hints` band** (`h - 2`, `hints_lines: 1`, 1 line): Discoverable keybindings for the current mode, ordered by frequency:
+   - **Keyboard-only views** (`hxmail` grammar): 1-space lead, `key` in `primary` + `" "` + `label` in `dim` (`244`), pairs separated by `"  "`, **NO** `[key]` brackets, with optional right-aligned legend/`1/N` in `dim` (`244`).
+   - **Mouse-clickable action bars** (`hx:agents` grammar): `[key] Label` in `blue` (`39`) to signal clickable hitboxes.
+4. **`minibuffer` band** (`h - 1`, `minibuffer_lines: 1`, always reserved 1 line): Transient status feedback, search/filter input (`/`), command palette (`:`), or destructive `y/N` confirmation prompt (`amber` 214, bold). Always reserved so it **never shifts `body` height** when idle. Input cursor is `▏` (ASCII `|`) in `blue` (`39`), never `█`. Flash messages use `✓` (`ok`) / `◐` (`stale`) marks.
 
 ---
 
-## 4. Components & States
+## 4. Components, States & Overlays
 
-- **Selectable Row**: `[cursor|space] [state_glyph] [4-char label if dense/ASCII] [primary name] [quiet metadata] [right-aligned age/metric]`. Selected row uses `selected_bg` (`238`) across the full row width plus `cursor` (`▸` / `>`).
+- **Selection**: `▸` (`blue` 39; ASCII `>`) + `selected_bg` (`238`, or `REVERSED` under `NO_COLOR`) padded across the full row width while preserving inner foreground colors.
+- **Quiet Metadata**: Human name first; secondary metadata separated by ` · ` (`mid_dot`) in `dim` (`244`), avoiding `key:value` prefix clutter; IDs quiet/right-aligned and dropped first on narrow screens.
 - **Tree View**: Uses `tree_mid`, `tree_last`, `tree_pipe` for parent-child process/task hierarchies (`hermes-tmux processes --tree`).
 - **Master-Detail Split**: Enabled only when terminal width `>= split_min_width` (`115` cols), separated by a single `rule` (`│` / `|`, `grey` 240). Below `115` cols, detail opens on `Enter` as a focused sub-view or inline expansion.
+- **Overlays** (`:` command palette, pickers, help): Dim background lines to `grey` (`240`) so the active overlay reads clearly without losing spatial context.
+- **Prose / Untrusted / Inspect Detail Sheets**: Left-rule `" │ "` (`grey` 240) with prose wrapped to `max_measure_prose` (`90` cols).
 - **Required View States**: Every view **MUST** design and render:
   - **Loading**: Explicit `STRT` / `loading...` indicator (never a blank screen).
   - **Empty**: Plain statement of why it is empty and the exact command/action to populate it.
@@ -90,13 +99,13 @@ All ecosystem TUIs use a **borderless 4-band vertical stack** (no outer box-draw
 
 ---
 
-## 5. Keybindings
+## 5. Keybindings & Mouse
 
-| Key | Action | Scope |
+| Key / Input | Action | Scope |
 | --- | --- | --- |
 | `j` / `Down` | Move cursor down | List / Tree / Body |
 | `k` / `Up` | Move cursor up | List / Tree / Body |
-| `g` / `Home` | Jump to top | List / Tree / Body |
+| `gg` / `Home` | Jump to top | List / Tree / Body |
 | `G` / `End` | Jump to bottom | List / Tree / Body |
 | `Ctrl-d` / `PgDn` | Page down | Body |
 | `Ctrl-u` / `PgUp` | Page up | Body |
@@ -106,8 +115,10 @@ All ecosystem TUIs use a **borderless 4-band vertical stack** (no outer box-draw
 | `r` | Manual refresh | View |
 | `?` | Toggle full keybinding help | View |
 | `q` | Quit view (never kills managed background workers) | Global |
+| `wheel_up` / `wheel_down` | Scroll viewport / move selection (SGR 1006) | Body / Detail |
+| Left click | Select row or activate `[key] Label` hitbox | Body / Hints |
 
-In Python (`hermes_tmux.tui`) and Rust (`ratatui`), arrow keys and `Enter`/`Esc` **MUST** work identically alongside vim-style `j/k/g/G`.
+In Python (`hermes_tmux.tui`) and Rust (`ratatui`), arrow keys and `Enter`/`Esc` **MUST** work identically alongside vim-style `j/k/gg/G`. Interactive views supporting mouse input **MUST** enable SGR 1006 extended mouse mode (`wheel_up`/`wheel_down` scrolling and row/hitbox click selection) and clean up mouse tracking on exit.
 
 ---
 

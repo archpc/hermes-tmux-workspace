@@ -124,6 +124,54 @@ def _compute_col_widths(
     return widths
 
 
+def apply_selected_bg(
+    line: str,
+    *,
+    width: int,
+    color: bool = True,
+    palette: tokens.Palette = tokens.PALETTE,
+) -> str:
+    """Pad ``line`` to ``width`` cells and apply ``palette.selected_bg`` across inner resets."""
+    if width <= 0:
+        return ""
+    clipped = width_mod.clip_ansi(line, width)
+    vw = width_mod.visible_width(clipped)
+    padded = clipped + (" " * max(0, width - vw))
+    if not color:
+        return padded
+    pal = palette or tokens.PALETTE
+    bg = int(pal.selected_bg)
+    bg_seq = "\x1b[48;5;%dm" % bg
+    reset_with_bg = "\x1b[0;48;5;%dm" % bg
+    body = padded.replace("\x1b[0m", reset_with_bg)
+    return "%s%s\x1b[0m" % (bg_seq, body)
+
+
+def render_prose_sheet(
+    lines: Sequence[str],
+    *,
+    width: int,
+    max_measure: int = 90,
+    color: bool = True,
+    palette: tokens.Palette = tokens.PALETTE,
+    ascii_mode: bool = False,
+) -> List[str]:
+    """Wrap untrusted/inspect prose to readable measure and prefix with a dim vertical bar."""
+    if width <= 0:
+        return []
+    pal = palette or tokens.PALETTE
+    ell = tokens.glyphs(ascii_mode).ellipsis
+    wrap_w = min(int(max_measure), max(20, int(width) - 4))
+    bar = " | " if ascii_mode else " \u2502 "
+    styled_bar = tokens.sgr(bar, fg=pal.grey, enabled=color)
+    out: List[str] = []
+    for raw in lines:
+        safe = sanitize.sanitize_multiline(raw)
+        for wrapped in width_mod.wrap_prose(safe, wrap_w):
+            out.append(width_mod.clip_ansi(styled_bar + wrapped, width, ellipsis=ell))
+    return out
+
+
 def render_table(
     columns: Sequence[Any],
     rows: Sequence[Sequence[Any]],
@@ -163,16 +211,20 @@ def render_table(
     for r_idx in range(start, end):
         row = rows[r_idx]
         is_sel = selected is not None and r_idx == selected
-        marker = (g.cursor + " ") if is_sel else "  "
+        if is_sel:
+            marker = tokens.sgr(g.cursor, fg=pal.blue, bold=True, enabled=color) + " "
+        else:
+            marker = "  "
         cells: List[str] = []
         for c_idx, ((_hdr, _w, align), cw) in enumerate(zip(specs, col_widths)):
             raw_val = row[c_idx] if c_idx < len(row) else ""
             safe_val = sanitize.sanitize_single_line(raw_val)
             cells.append(width_mod.fit(safe_val, cw, align=align, ellipsis=g.ellipsis))
         line = marker + spacer.join(cells)
-        line = width_mod.fit(line, width, ellipsis=g.ellipsis) if is_sel else width_mod.clip(line, width, ellipsis=g.ellipsis)
-        if is_sel and color:
-            line = tokens.sgr(line, bg=pal.selected_bg, bold=True, enabled=True)
+        if is_sel:
+            line = apply_selected_bg(line, width=width, color=color, palette=pal)
+        else:
+            line = width_mod.clip(line, width, ellipsis=g.ellipsis)
         out.append(line)
     return out
 
@@ -238,8 +290,14 @@ def render_confirm_bar(
         return ""
     pal = palette or tokens.PALETTE
     ell = tokens.glyphs(ascii_mode).ellipsis
-    safe_msg = sanitize.sanitize_single_line(message)
-    prompt = "%s [%s/%s]" % (safe_msg, sanitize.sanitize_single_line(yes_label), sanitize.sanitize_single_line(no_label))
+    safe_msg = sanitize.sanitize_single_line(message).rstrip()
+    safe_yes = sanitize.sanitize_single_line(yes_label)
+    safe_no = sanitize.sanitize_single_line(no_label)
+    low = safe_msg.lower()
+    if low.endswith("[y/n]") or low.endswith("[%s/%s]" % (safe_yes.lower(), safe_no.lower())):
+        prompt = safe_msg
+    else:
+        prompt = "%s [%s/%s]" % (safe_msg, safe_yes, safe_no)
     styled = tokens.sgr(prompt, fg=pal.amber, bold=True, enabled=color)
     return width_mod.clip_ansi(styled, width, ellipsis=ell)
 
@@ -254,19 +312,22 @@ def render_help_overlay(
     ascii_mode: bool = False,
     palette: Optional[tokens.Palette] = None,
 ) -> List[str]:
-    """Render a keybinding help overlay."""
+    """Render a keybinding help overlay matching hxmail render_help styling."""
     if width <= 0:
         return []
     pal = palette or tokens.PALETTE
     g = tokens.glyphs(ascii_mode)
+    header = width_mod.clip(sanitize.sanitize_single_line(title).upper(), width, ellipsis=g.ellipsis)
     out: List[str] = [
-        tokens.sgr(width_mod.clip(sanitize.sanitize_single_line(title), width, ellipsis=g.ellipsis), fg=pal.blue, bold=True, enabled=color)
+        tokens.sgr(header, fg=pal.dim, bold=False, enabled=color)
     ]
     key_w = min(max((width_mod.cell_width(sanitize.sanitize_single_line(k)) for k, _d in bindings), default=4), max(6, width // 3))
     for k, desc in bindings:
         sk = width_mod.fit(sanitize.sanitize_single_line(k), key_w, ellipsis=g.ellipsis)
         sd = sanitize.sanitize_single_line(desc)
-        line = "%s  %s" % (tokens.sgr(sk, fg=pal.blue, bold=True, enabled=color), sd)
+        k_styled = tokens.sgr(sk, fg=pal.primary, bold=True, enabled=color)
+        d_styled = tokens.sgr(sd, fg=pal.dim, enabled=color)
+        line = "   %s  %s" % (k_styled, d_styled)
         out.append(width_mod.clip_ansi(line, width, ellipsis=g.ellipsis))
     if height is not None and height > 0:
         out = out[:height]

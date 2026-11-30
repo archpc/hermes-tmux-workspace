@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from hermes_tmux import cli, labels, registry, render
-from hermes_tmux.tui import sanitize, tokens, width as tui_width
+from hermes_tmux.tui import chrome, components, sanitize, tokens, width as tui_width
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _CONTRACT_PATH = _REPO_ROOT / "contracts" / "tui-tokens.v1.json"
@@ -229,6 +229,28 @@ class TestAppsTableRendering(unittest.TestCase):
                     cols,
                     f"line exceeded width {cols}: {ln!r}",
                 )
+
+
+class TestHxmailHxAgentsChromeParity(unittest.TestCase):
+    def test_top_level_exports_and_hxmail_grammar(self) -> None:
+        from hermes_tmux import tui
+
+        self.assertIs(tui.apply_selected_bg, components.apply_selected_bg)
+        self.assertIs(tui.render_prose_sheet, components.render_prose_sheet)
+
+        # Clean section header (no rule, no count)
+        self.assertEqual(
+            chrome.section_header("Agents", width=30, count=5, color=False),
+            "  AGENTS",
+        )
+        # Bracketless hints_bar with right-aligned counter
+        hints = chrome.hints_bar([("j/k", "select"), ("q", "quit")], width=40, right="1/5", color=False)
+        self.assertTrue(hints.startswith(" j/k select  q quit"))
+        self.assertTrue(hints.endswith("1/5"))
+        # Selected bg survives inner resets
+        row = components.apply_selected_bg("\x1b[38;5;114mRUN\x1b[0m worker", width=20, color=True)
+        self.assertIn("\x1b[0;48;5;238m", row)
+        self.assertEqual(tui_width.visible_width(row), 20)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ from .chrome import (
 )
 from .components import (
     ViewportState,
+    apply_selected_bg,
     render_confirm_bar,
     render_empty_state,
     render_error_state,
@@ -20,6 +21,7 @@ from .components import (
     render_inspector,
     render_notice,
     render_progress_bar,
+    render_prose_sheet,
     render_table,
     render_tree_prefix,
 )
@@ -96,6 +98,8 @@ __all__ = [
     "split_columns",
     "compose_frame",
     "ViewportState",
+    "apply_selected_bg",
+    "render_prose_sheet",
     "render_table",
     "render_tree_prefix",
     "render_inspector",

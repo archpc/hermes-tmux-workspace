@@ -54,6 +54,8 @@ class GlyphSet:
     tree_empty: str
     rule: str
     cursor: str
+    input_cursor: str
+    mid_dot: str
 
 
 UNICODE_GLYPHS = GlyphSet(
@@ -70,6 +72,8 @@ UNICODE_GLYPHS = GlyphSet(
     tree_empty="   ",
     rule="\u2500",
     cursor="\u25b8",
+    input_cursor="\u258f",
+    mid_dot="\u00b7",
 )
 
 ASCII_GLYPHS = GlyphSet(
@@ -86,6 +90,8 @@ ASCII_GLYPHS = GlyphSet(
     tree_empty="   ",
     rule="-",
     cursor=">",
+    input_cursor="|",
+    mid_dot="|",
 )
 
 

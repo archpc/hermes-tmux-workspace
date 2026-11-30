@@ -92,6 +92,11 @@ class TestTokens(unittest.TestCase):
         self.assertEqual(data["palette"]["green"], 114)
         self.assertIn("healthy", data["states"])
 
+        self.assertEqual(tokens.glyphs(False).input_cursor, "\u258f")
+        self.assertEqual(tokens.glyphs(True).input_cursor, "|")
+        self.assertEqual(tokens.glyphs(False).mid_dot, "\u00b7")
+        self.assertEqual(tokens.glyphs(True).mid_dot, "|")
+
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "tokens.json"
             p.write_text(json.dumps({"custom": 42}), encoding="utf-8")
@@ -168,18 +173,37 @@ class TestChrome(unittest.TestCase):
 
         tb = chrome.title_bar("Hermes", "2 active", width=30, color=False)
         self.assertEqual(width.visible_width(tb), 30)
-        self.assertIn("Hermes", tb)
+        self.assertIn("HERMES", tb)
         self.assertIn("2 active", tb)
+
+        tb_sub = chrome.title_bar("Hermes", "ok", width=40, subtitle="inbox", color=False, ascii_mode=False)
+        self.assertIn("HERMES \u00b7 inbox", tb_sub)
+        tb_sub_ascii = chrome.title_bar("Hermes", "ok", width=40, subtitle="inbox", color=False, ascii_mode=True)
+        self.assertIn("HERMES | inbox", tb_sub_ascii)
 
         hb = chrome.hints_bar([("q", "Quit"), ("j/k", "Move")], 40, color=True)
         self.assertLessEqual(width.visible_width(hb), 40)
+        hb_plain = chrome.hints_bar([("q", "Quit"), ("j/k", "Move")], width=40, right="1/10", color=False)
+        self.assertTrue(hb_plain.startswith(" q Quit  j/k Move"))
+        self.assertTrue(hb_plain.endswith("1/10"))
+        self.assertNotIn("[q]", hb_plain)
+
+        hb_click = chrome.hints_bar([("q", "Quit")], width=30, right="help", clickable=True, color=True)
+        self.assertIn("\x1b[1;38;5;39m[q]\x1b[0m", hb_click)
+        self.assertIn("help", hb_click)
 
         mb = chrome.minibuffer_bar("Filter:", "abc", width=20, color=False, ascii_mode=True)
-        self.assertEqual(mb, "Filter: abc_")
+        self.assertEqual(mb, "Filter: abc|")
+        mb_uni = chrome.minibuffer_bar("Filter:", "abc", width=20, color=True, ascii_mode=False)
+        self.assertIn("\x1b[38;5;39m\u258f\x1b[0m", mb_uni)
+        self.assertEqual(chrome.minibuffer_bar("", "", width=20, color=True), "")
+        self.assertEqual(chrome.minibuffer_bar("Filter:", "abc", width=20, active=False, color=False), "Filter: abc")
 
         sh = chrome.section_header("Workers", width=20, count=3, color=False, ascii_mode=True)
-        self.assertEqual(width.visible_width(sh), 20)
-        self.assertTrue(sh.startswith("Workers (3) -"))
+        self.assertEqual(sh, "  WORKERS")
+        sh_rule = chrome.section_header("Workers", width=20, count=3, rule=True, color=False, ascii_mode=True)
+        self.assertEqual(width.visible_width(sh_rule), 20)
+        self.assertTrue(sh_rule.startswith("Workers (3) -"))
 
     def test_split_columns_and_compose_frame(self) -> None:
         cols = chrome.split_columns(["a", "b"], ["1", "2"], 20, left_width=8, gap=2)
@@ -235,8 +259,43 @@ class TestComponents(unittest.TestCase):
         self.assertLessEqual(max(width.visible_width(x) for x in insp), 24)
 
         self.assertIn("[y/n]", components.render_confirm_bar("Delete?", width=30, color=False))
+        self.assertEqual(
+            components.render_confirm_bar("Delete? [y/N]", width=30, yes_label="y", no_label="n", color=False),
+            "Delete? [y/N]",
+        )
+        self.assertEqual(
+            components.render_confirm_bar("Delete? [y/n]", width=30, yes_label="y", no_label="N", color=False),
+            "Delete? [y/n]",
+        )
         help_lines = components.render_help_overlay([("q", "Quit")], width=30, color=False)
         self.assertEqual(len(help_lines), 2)
+        self.assertEqual(help_lines[0], "KEYBINDINGS")
+        self.assertTrue(help_lines[1].startswith("   q"))
+
+        sel_line = components.apply_selected_bg(
+            tokens.sgr("hi", fg=39) + " there",
+            width=12,
+            color=True,
+        )
+        self.assertTrue(sel_line.startswith("\x1b[48;5;238m"))
+        self.assertIn("\x1b[0;48;5;238m", sel_line)
+        self.assertTrue(sel_line.endswith("\x1b[0m"))
+        self.assertEqual(width.visible_width(sel_line), 12)
+        sel_plain = components.apply_selected_bg("hi there", width=12, color=False)
+        self.assertEqual(sel_plain, "hi there    ")
+        self.assertNotIn("\x1b", sel_plain)
+
+        prose = components.render_prose_sheet(
+            ["hello\x1b[31m world from untrusted prose", "second"],
+            width=30,
+            max_measure=20,
+            color=False,
+            ascii_mode=False,
+        )
+        self.assertTrue(all(ln.startswith(" \u2502 ") for ln in prose))
+        self.assertTrue(all("\x1b" not in ln for ln in prose))
+        prose_ascii = components.render_prose_sheet(["line"], width=30, color=False, ascii_mode=True)
+        self.assertEqual(prose_ascii, [" | line"])
         self.assertEqual(len(components.render_empty_state("Nothing", width=20, hint="Press r", color=False)), 2)
         self.assertIn("x Boom", components.render_error_state("Boom", width=20, color=False, ascii_mode=True)[0])
         pbar = components.render_progress_bar(0.5, 20, color=False, ascii_mode=True)

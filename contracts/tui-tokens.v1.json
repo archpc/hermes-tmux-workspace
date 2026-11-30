@@ -18,7 +18,9 @@
       "tree_mid": "├─ ",
       "tree_last": "└─ ",
       "tree_pipe": "│  ",
-      "ok": "✓"
+      "ok": "✓",
+      "input_cursor": "▏",
+      "mid_dot": "·"
     },
     "ascii": {
       "cursor": ">",
@@ -27,7 +29,9 @@
       "tree_mid": "|- ",
       "tree_last": "\\- ",
       "tree_pipe": "|  ",
-      "ok": "+"
+      "ok": "+",
+      "input_cursor": "|",
+      "mid_dot": "|"
     }
   },
   "states": {
@@ -87,8 +91,13 @@
       "hints",
       "minibuffer"
     ],
+    "title_lines": 1,
+    "hints_lines": 1,
+    "minibuffer_lines": 1,
     "split_min_width": 115,
-    "max_measure_prose": 90
+    "max_measure_prose": 90,
+    "max_content_width": 118,
+    "wide_content_width": 136
   },
   "polling": {
     "pending_s": 0.5,

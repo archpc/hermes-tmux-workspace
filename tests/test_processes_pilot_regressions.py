@@ -99,7 +99,7 @@ class TestResponsiveAndNarrowLayouts(unittest.TestCase):
                     colour=colour,
                     controls=True,
                 )
-                lines = out.splitlines()
+                lines = out.split("\n")
                 self.assertEqual(len(lines), height, f"height mismatch for {width}x{height} colour={colour}")
                 for ln in lines:
                     self.assertLessEqual(
@@ -330,7 +330,7 @@ class TestNavigationViewportFilteringAndHelp(unittest.TestCase):
         ctrl.handle_key("?")
         self.assertTrue(ctrl.help_open)
         frame = ctrl.render(width=90, height=25)
-        self.assertIn("hx:processes Keybindings", frame)
+        self.assertIn("HX:PROCESSES KEYBINDINGS", frame)
         self.assertIn("Live filter", frame)
 
         ctrl.handle_key("esc")
@@ -464,6 +464,111 @@ class TestAdaptivePollingAndFrameDiffer(unittest.TestCase):
         self.assertEqual(len(buf.getvalue()), first_len)
         self.assertTrue(differ.render("frame-b", 80, 24, stream=buf, clear_screen=False))
         self.assertGreater(len(buf.getvalue()), first_len)
+
+
+class TestHxmailHxAgentsVisualParity(unittest.TestCase):
+    def test_single_line_title_clean_section_header_and_bracketless_hints(self):
+        procs = [
+            _make_proc("gw-main", pid=1001, session="s-1", session_title="Gateway Main"),
+            _make_proc("wrk-2", pid=1002, stale=True, stale_reason="silent"),
+        ]
+        snap = {"host": "macbook.local", "summary": processes.compute_summary(procs), "processes": procs}
+        out = processes.render_processes(
+            snap, width=100, height=18, selected_idx=0, colour=False, controls=True, ascii_mode=False
+        )
+        lines = out.split("\n")
+        self.assertEqual(len(lines), 18)
+        # Line 0: single-line title bar
+        self.assertIn("HERMES PROCESSES · macbook.local", lines[0])
+        self.assertIn("2 running · 1 stale", lines[0])
+        # Line 1: blank; Line 2: clean section header (no count, no rule)
+        self.assertEqual(lines[1], "")
+        self.assertEqual(lines[2], "  PROCESSES")
+        self.assertNotIn("────", out)
+        # Line -2: bracketless hints with 1/2 position counter
+        self.assertTrue(lines[-2].startswith(" j/k select  / filter"))
+        self.assertNotIn("[j/k]", lines[-2])
+        self.assertTrue(lines[-2].endswith("1/2"))
+        # Line -1: reserved blank minibuffer when idle
+        self.assertEqual(lines[-1], "")
+
+    def test_minibuffer_filter_cursor_confirm_no_dup_and_flash_notice_never_shift_body(self):
+        procs = [_make_proc("gw-main", pid=1001), _make_proc("wrk-2", pid=1002)]
+        snap = {"host": "h", "summary": processes.compute_summary(procs), "processes": procs}
+        ctrl = processes.ProcessesController(
+            runner=lambda argv, **kw: (0, json.dumps(snap), "")
+            if argv[1:3] == ["ps", "--json"]
+            else (0, "stopped gw-main", "")
+        )
+        ctrl.refresh()
+
+        idle_lines = ctrl.render(width=90, height=16, colour=True).split("\n")
+        self.assertEqual(len(idle_lines), 16)
+
+        # Filtering shows blue ▏ cursor in reserved last line
+        ctrl.handle_key("/")
+        ctrl.handle_key("g")
+        filt_lines = ctrl.render(width=90, height=16, colour=True).split("\n")
+        self.assertEqual(len(filt_lines), 16)
+        self.assertIn("\x1b[38;5;39m▏\x1b[0m", filt_lines[-1])
+        self.assertEqual(idle_lines[1:3], filt_lines[1:3])
+
+        # Escape filter, trigger stop confirm -> no duplicate [y/N]
+        ctrl.handle_key("esc")
+        ctrl.handle_key("s")
+        conf_lines = ctrl.render(width=90, height=16, colour=False).split("\n")
+        self.assertEqual(len(conf_lines), 16)
+        self.assertIn("[y/N]", conf_lines[-1])
+        self.assertEqual(conf_lines[-1].count("[y/N]"), 1)
+
+        # Confirm yes -> ✓ flash notice in reserved last line
+        ctrl.handle_key("y")
+        flash_lines = ctrl.render(width=90, height=16, colour=False).split("\n")
+        self.assertEqual(len(flash_lines), 16)
+        self.assertIn("✓", flash_lines[-1])
+
+    def test_selected_bg_survives_inner_resets_and_line2_is_dim_244(self):
+        procs = [_make_proc("gw-main", pid=1001, subsystem="gateway")]
+        snap = {"host": "h", "summary": processes.compute_summary(procs), "processes": procs}
+        out = processes.render_processes(snap, width=100, height=14, selected_idx=0, colour=True)
+        lines = out.split("\n")
+        # Row line 1 is at index 3 (title, blank, PROCESSES, row_line_1)
+        self.assertIn("\x1b[0;48;5;238m", lines[3])
+        # Row line 2 is at index 4 and must be styled dim 244
+        self.assertIn("\x1b[38;5;244m", lines[4])
+
+    def test_inspect_sheet_uses_prose_rule_and_mouse_wheel_navigates(self):
+        procs = [_make_proc("gw-main", pid=1001), _make_proc("wrk-2", pid=1002)]
+        snap = {"host": "h", "summary": processes.compute_summary(procs), "processes": procs}
+        out = processes.render_processes(
+            snap, width=90, height=14, colour=False, ascii_mode=False, inspect_text="Line A\nLine B"
+        )
+        self.assertIn(" │ Line A", out)
+        self.assertIn(" │ Line B", out)
+
+        parser = processes.ProcessInputParser()
+        # SGR mouse wheel down (btn 65) -> j, wheel up (btn 64) -> k
+        keys = parser.feed(b"\x1b[<65;10;5M\x1b[<64;10;5M")
+        self.assertEqual(keys, ["j", "k"])
+
+    def test_exact_viewport_slicing_keeps_selected_visible_with_wrapped_rows(self):
+        procs = [
+            _make_proc(
+                f"proc-{i:02d}",
+                pid=3000 + i,
+                stale=True,
+                stale_reason="very_long_stale_reason_that_wraps_line_two_onto_extra_lines",
+                failure_reason="another_long_failure_reason_for_wrapping",
+            )
+            for i in range(12)
+        ]
+        snap = {"host": "h", "summary": processes.compute_summary(procs), "processes": procs}
+        for sel in (0, 5, 11):
+            out = processes.render_processes(
+                snap, width=70, height=12, selected_idx=sel, colour=False, controls=True
+            )
+            self.assertEqual(len(out.split("\n")), 12)
+            self.assertIn(f"proc-{sel:02d}", out)
 
 
 if __name__ == "__main__":

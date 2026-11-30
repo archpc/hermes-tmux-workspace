@@ -45,28 +45,35 @@ def title_bar(
     right: str = "",
     *,
     width: int,
+    subtitle: str = "",
     color: bool = True,
-    ascii_mode: bool = False,
     palette: Optional[tokens.Palette] = None,
+    ascii_mode: bool = False,
     bold: bool = True,
 ) -> str:
-    """Render top-band title bar with optional right-aligned status."""
+    """Render top-band title bar with optional subtitle and right-aligned status."""
     pal = palette or tokens.PALETTE
-    ell = tokens.glyphs(ascii_mode).ellipsis
-    safe_title = sanitize.sanitize_single_line(title)
+    g = tokens.glyphs(ascii_mode)
+    safe_title = sanitize.sanitize_single_line(title).upper()
+    styled_left = tokens.sgr(safe_title, fg=pal.primary, bold=bold, enabled=color)
+    if subtitle:
+        safe_sub = sanitize.sanitize_single_line(subtitle)
+        if safe_sub:
+            styled_left += tokens.sgr(f" {g.mid_dot} {safe_sub}", fg=pal.dim, enabled=color)
     safe_right = sanitize.sanitize_single_line(right)
-    styled_title = tokens.sgr(safe_title, fg=pal.primary, bold=bold, enabled=color)
     styled_right = tokens.sgr(safe_right, fg=pal.dim, enabled=color) if safe_right else ""
-    return lr_line(styled_title, styled_right, width, ellipsis=ell)
+    return lr_line(styled_left, styled_right, width, ellipsis=g.ellipsis)
 
 
 def hints_bar(
     hints: Sequence[Tuple[str, str]],
-    width: int,
+    width: int = 80,
     *,
+    right: str = "",
+    clickable: bool = False,
     color: bool = True,
-    ascii_mode: bool = False,
     palette: Optional[tokens.Palette] = None,
+    ascii_mode: bool = False,
     sep: str = "  ",
 ) -> str:
     """Render bottom-band keybinding hints within ``width`` columns."""
@@ -80,38 +87,51 @@ def hints_bar(
         lbl = sanitize.sanitize_single_line(label)
         if not k and not lbl:
             continue
-        k_str = tokens.sgr("[%s]" % k, fg=pal.blue, bold=True, enabled=color) if k else ""
+        if clickable:
+            k_str = tokens.sgr("[%s]" % k, fg=pal.blue, bold=True, enabled=color) if k else ""
+        else:
+            k_str = tokens.sgr(k, fg=pal.primary, enabled=color) if k else ""
         l_str = tokens.sgr(lbl, fg=pal.dim, enabled=color) if lbl else ""
         if k_str and l_str:
             parts.append("%s %s" % (k_str, l_str))
         else:
             parts.append(k_str or l_str)
     joined = sep.join(parts)
+    if not clickable and joined:
+        joined = " " + joined
+    safe_right = sanitize.sanitize_single_line(right)
+    if safe_right:
+        styled_right = tokens.sgr(safe_right, fg=pal.dim, enabled=color)
+        return lr_line(joined, styled_right, width, ellipsis=ell)
     return width_mod.clip_ansi(joined, width, ellipsis=ell)
 
 
 def minibuffer_bar(
-    prompt: str,
+    prompt: str = "",
     value: str = "",
     *,
     width: int,
+    active: Optional[bool] = None,
     color: bool = True,
-    ascii_mode: bool = False,
-    cursor: bool = True,
     palette: Optional[tokens.Palette] = None,
+    ascii_mode: bool = False,
+    cursor: Optional[bool] = None,
 ) -> str:
     """Render an interactive prompt/filter bar for the bottom band."""
     if width <= 0:
         return ""
+    if not prompt and not value:
+        return ""
     pal = palette or tokens.PALETTE
-    ell = tokens.glyphs(ascii_mode).ellipsis
+    g = tokens.glyphs(ascii_mode)
+    is_active = active if active is not None else (cursor if cursor is not None else True)
     safe_prompt = sanitize.sanitize_single_line(prompt)
     safe_val = sanitize.defuse(value).replace("\n", " ").replace("\r", "")
-    cursor_ch = ("_" if ascii_mode else "\u2588") if cursor else ""
-    p_str = tokens.sgr(safe_prompt, fg=pal.blue, bold=True, enabled=color)
-    v_str = safe_val + (tokens.sgr(cursor_ch, fg=pal.primary, enabled=color) if cursor_ch else "")
+    cursor_str = tokens.sgr(g.input_cursor, fg=pal.blue, enabled=color) if is_active else ""
+    p_str = tokens.sgr(safe_prompt, fg=pal.blue, bold=True, enabled=color) if safe_prompt else ""
+    v_str = safe_val + cursor_str
     line = "%s %s" % (p_str, v_str) if safe_prompt else v_str
-    return width_mod.clip_ansi(line, width, ellipsis=ell)
+    return width_mod.clip_ansi(line, width, ellipsis=g.ellipsis)
 
 
 def section_header(
@@ -119,16 +139,23 @@ def section_header(
     *,
     width: int,
     count: Optional[int] = None,
+    rule: bool = False,
+    indent: int = 2,
     color: bool = True,
-    ascii_mode: bool = False,
     palette: Optional[tokens.Palette] = None,
+    ascii_mode: bool = False,
 ) -> str:
-    """Render a borderless section header with a subtle trailing rule."""
+    """Render a borderless section header (clean uppercase dim by default, or with rule)."""
     if width <= 0:
         return ""
     pal = palette or tokens.PALETTE
     g = tokens.glyphs(ascii_mode)
     safe_label = sanitize.sanitize_single_line(label)
+    if not rule:
+        prefix = " " * max(0, int(indent))
+        text = prefix + safe_label.upper()
+        text_clipped = width_mod.clip(text, width, ellipsis=g.ellipsis)
+        return tokens.sgr(text_clipped, fg=pal.dim, bold=False, enabled=color)
     text = "%s (%d)" % (safe_label, count) if count is not None else safe_label
     text_clipped = width_mod.clip(text, width, ellipsis=g.ellipsis)
     tw = width_mod.cell_width(text_clipped)
@@ -136,8 +163,8 @@ def section_header(
     rem = width - tw - 1
     if rem <= 0:
         return styled_label
-    rule = tokens.sgr(g.rule * rem, fg=pal.grey, enabled=color)
-    return "%s %s" % (styled_label, rule)
+    rule_str = tokens.sgr(g.rule * rem, fg=pal.grey, enabled=color)
+    return "%s %s" % (styled_label, rule_str)
 
 
 def split_columns(
