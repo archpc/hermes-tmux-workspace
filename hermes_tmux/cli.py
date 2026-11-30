@@ -352,6 +352,11 @@ def _up() -> int:
     )
     if not mail_wid:
         print("hermes-tmux: warning: could not create hx:mail")
+    proc_wid, _proc_state = ensure_aux_window(
+        key, session_id, "processes", focus=False, after_window=mail_wid or window_id
+    )
+    if not proc_wid:
+        print("hermes-tmux: warning: could not create hx:processes")
     _start_watcher(key)
     watch.render_and_publish(key, session_label=session_name)
     print("hermes-tmux: workspace ready  (%s)" % window_id)
