@@ -404,6 +404,19 @@ class TestProcessesCLI(unittest.TestCase):
         _cwd, cmd = cli._aux_command("processes", "/bin/zsh")
         self.assertIn("-m hermes_tmux processes --tui", cmd)
 
+    def test_adaptive_polling_intervals_and_manual_refresh(self):
+        ctrl = processes.ProcessesController(runner=lambda argv, **kw: (0, '{"summary": {}, "processes": []}', ""))
+        self.assertEqual(processes.compute_poll_interval(ctrl, visible=True), 2.0)
+        self.assertEqual(processes.compute_poll_interval(ctrl, visible=False), 10.0)
+        ctrl.pending_confirm = ("stop", "gw:1", "Stop? [y/N]")
+        self.assertEqual(processes.compute_poll_interval(ctrl, visible=True), 0.5)
+        self.assertEqual(processes.compute_poll_interval(ctrl, visible=False), 0.5)
+        ctrl.pending_confirm = None
+        calls = []
+        ctrl.runner = lambda argv, **kw: (calls.append(argv), (0, '{"summary": {}, "processes": []}', ""))[1]
+        ctrl.handle_key("r")
+        self.assertEqual(len(calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
