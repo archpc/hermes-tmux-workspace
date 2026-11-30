@@ -1,0 +1,172 @@
+# Hermes Ecosystem TUI Design System (v1.0)
+
+Status: Canonical Cross-Language Design Contract
+Implementations: Python (`hermes_tmux.tui`), Rust (`ratatui` / `hxmail`), and `testbench`.
+Machine-Readable Tokens: `contracts/tui-tokens.v1.json`.
+Governing Standard: `~/.hermes/DESIGN.md` (operational tools read as instruments).
+
+---
+
+## 1. Design Posture
+
+Every terminal interface in the Hermes ecosystem is an operational instrument:
+1. **True before impressive**: Show only measured or observed state; mark missing or unknown data explicitly.
+2. **Legible before compact**: Never shrink labels into ambiguity to fit an arbitrary box.
+3. **Clear before dense, dense before empty**: Align columns, keep rhythm steady, and use whitespace structurally.
+4. **Meaning before decoration**: No outer box borders, no decorative gradients, no icons beside every label.
+5. **Direct before abstracted**: Human names first; IDs, hashes, and timestamps secondary and quiet.
+
+Nothing essential may ever be conveyed by color alone. Every state **MUST** remain distinguishable in grayscale, under `NO_COLOR=1`, and in ASCII-only terminals.
+
+---
+
+## 2. Semantic Tokens (`contracts/tui-tokens.v1.json`)
+
+All implementations **MUST** source palette indices, glyphs, state mappings, layout thresholds, and polling intervals from `contracts/tui-tokens.v1.json` (or generate language-native constants directly from it).
+
+### 2.1 256-Color Palette
+| Token | 256-Color Index | Role |
+| --- | --- | --- |
+| `primary` | `null` (terminal default fg) | Primary text, headings, active labels |
+| `dim` | `244` | Secondary metadata, timestamps, `exited`/`unknown` states |
+| `grey` | `240` | Hairlines (`hrule`/`rule`), subtle separators |
+| `blue` | `39` | `starting` state, active info/filter indicator |
+| `green` | `114` | `healthy`/`running` state, success confirmation |
+| `amber` | `214` | Warnings: `draining`, `stale`, `orphan`, release drift, confirmation prompt |
+| `red` | `203` | `unhealthy`/error state, failed checks |
+| `selected_bg` | `238` | Active row selection highlight (background) |
+
+### 2.2 Semantic States
+Every state has a **unique combination** of Unicode glyph, ASCII fallback, 4-character fixed-width label, and color:
+
+| State Key | Unicode | ASCII | Label (4-char) | Color Token |
+| --- | --- | --- | --- | --- |
+| `healthy` | `●` | `*` | `RUN ` | `green` (114) |
+| `starting` | `◌` | `+` | `STRT` | `blue` (39) |
+| `draining` | `◔` | `~` | `DRN ` | `amber` (214) |
+| `stale` | `◐` | `~` | `STAL` | `amber` (214) |
+| `orphan` | `▲` | `!` | `ORPH` | `amber` (214) |
+| `unhealthy` | `✗` | `x` | `UNHL` | `red` (203) |
+| `exited` | `○` | `o` | `EXIT` | `dim` (244) |
+| `unknown` | `·` | `.` | `UNKN` | `dim` (244) |
+
+Note: `draining` and `stale` share ASCII `~` and color `amber`, so the 4-char label (`DRN ` vs `STAL`) is mandatory whenever ASCII mode is active or states appear together.
+
+### 2.3 Chrome Glyphs
+| Token | Unicode | ASCII | Usage |
+| --- | --- | --- | --- |
+| `cursor` | `▸` | `>` | Active row indicator |
+| `rule` | `│` | `\|` | Vertical split separator |
+| `hrule` | `─` | `-` | Horizontal band divider |
+| `tree_mid` | `├─ ` | `|- ` | Non-final tree branch |
+| `tree_last` | `└─ ` | `\- ` | Final tree branch |
+| `tree_pipe` | `│  ` | `\|  ` | Tree continuation indent |
+| `ok` | `✓` | `+` | Verified / passed check |
+
+---
+
+## 3. 4-Band Borderless Layout
+
+All ecosystem TUIs use a **borderless 4-band vertical stack** (no outer box-drawing frame, saving 2 columns and 2 rows):
+
+1. **`title` band** (1–2 lines): View name, active profile/scope, and right-aligned live summary counters (e.g., `3 running  1 stale  0 unhealthy`). Separated from body by whitespace or a single `hrule` (`240`).
+2. **`body` band** (flexible height): Primary operational content (table, list, tree, or master-detail split). Scrollable; preserves scroll offset across background refreshes.
+3. **`hints` band** (1 line): Discoverable keybindings for the current mode, quiet (`dim` 244), ordered by frequency.
+4. **`minibuffer` band** (1 line): Transient status feedback, search/filter input (`/`), or destructive `y/N` confirmation prompt (`amber` 214, bold). Never shifts the `body` height when idle (reserve the line).
+
+---
+
+## 4. Components & States
+
+- **Selectable Row**: `[cursor|space] [state_glyph] [4-char label if dense/ASCII] [primary name] [quiet metadata] [right-aligned age/metric]`. Selected row uses `selected_bg` (`238`) across the full row width plus `cursor` (`▸` / `>`).
+- **Tree View**: Uses `tree_mid`, `tree_last`, `tree_pipe` for parent-child process/task hierarchies (`hermes-tmux processes --tree`).
+- **Master-Detail Split**: Enabled only when terminal width `>= split_min_width` (`115` cols), separated by a single `rule` (`│` / `|`, `grey` 240). Below `115` cols, detail opens on `Enter` as a focused sub-view or inline expansion.
+- **Required View States**: Every view **MUST** design and render:
+  - **Loading**: Explicit `STRT` / `loading...` indicator (never a blank screen).
+  - **Empty**: Plain statement of why it is empty and the exact command/action to populate it.
+  - **Partial / Stale**: Show available data alongside a `STAL` indicator and age.
+  - **Failed**: Show `UNHL` / error reason and next corrective action.
+  - **Confirmation**: Explicit `CONFIRM: <action> [y/N]` in the `minibuffer` before any destructive mutation (`stop`, `restart`, `reap`, `delete`).
+
+---
+
+## 5. Keybindings
+
+| Key | Action | Scope |
+| --- | --- | --- |
+| `j` / `Down` | Move cursor down | List / Tree / Body |
+| `k` / `Up` | Move cursor up | List / Tree / Body |
+| `g` / `Home` | Jump to top | List / Tree / Body |
+| `G` / `End` | Jump to bottom | List / Tree / Body |
+| `Ctrl-d` / `PgDn` | Page down | Body |
+| `Ctrl-u` / `PgUp` | Page up | Body |
+| `Enter` | Open / inspect / drill down | Selected item |
+| `Esc` | Close detail / cancel filter / dismiss prompt | Modal / Minibuffer |
+| `/` | Filter / search | List / Tree |
+| `r` | Manual refresh | View |
+| `?` | Toggle full keybinding help | View |
+| `q` | Quit view (never kills managed background workers) | Global |
+
+In Python (`hermes_tmux.tui`) and Rust (`ratatui`), arrow keys and `Enter`/`Esc` **MUST** work identically alongside vim-style `j/k/g/G`.
+
+---
+
+## 6. Responsive Breakpoints & Typography
+
+- **Wide / Split (`>= 115` cols, `split_min_width`)**: Master-detail split allowed; prose columns capped at `max_measure_prose` (`90` cols) for readability.
+- **Standard (`80–114` cols)**: Single-column list/table with primary name, state, and key right-aligned metric.
+- **Narrow (`< 80` cols)**: Drop secondary metadata columns (PIDs, hashes, secondary timestamps) before shrinking the primary human name or state indicator.
+- **Tabular Alignment**: Numeric columns (PIDs, durations, counts) use fixed-width right-aligned formatting.
+
+---
+
+## 7. Unicode Width, Truncation & Sanitization
+
+### 7.1 Display Width & Truncation
+- Column widths and clipping **MUST** be computed in terminal display cells (`wcwidth` in Python, `unicode-width` in Rust), never `len(str)` or byte length.
+- ANSI SGR sequences (`\x1b[...m`) **MUST** be preserved without counting toward display width, and every clipped styled string **MUST** terminate with a reset (`\x1b[0m`) if opened.
+- Every truncated string **MUST** be marked with `…` (Unicode) or `...` (ASCII) so truncated data is never mistaken for complete data.
+
+### 7.2 Untrusted Content Sanitization
+All external strings (log lines, worker goals, mail subjects, process command lines, filenames) **MUST** be sanitized before rendering:
+- Strip C0/C1 control characters (`\x00-\x1f`, `\x7f-\x9f`) except intended formatting handled by the renderer.
+- Strip bidirectional override/isolate characters (`\u061c`, `\u200e`, `\u200f`, `\u202a-\u202e`, `\u2066-\u2069`) to prevent Trojan Source / visual spoofing.
+- Strip non-SGR escape sequences (CSI cursor moves, OSC hyperlinks/title injections, DCS).
+
+---
+
+## 8. Viewport Rendering & Adaptive Polling
+
+- **No Scroll Theft**: Background refreshes **MUST NOT** reset the user's scroll offset, jump selection to row 0, or shift layout under the cursor.
+- **Diff / Double-Buffered Output**: Render to an off-screen buffer and flush atomically per frame (or via `ratatui` diffing) to avoid flicker.
+- **Adaptive Polling Cadence** (from `contracts/tui-tokens.v1.json`):
+  - `pending_s` (`0.5s`): Active transition, starting worker, or pending action.
+  - `visible_active_s` (`2.0s`): Pane is visible and user interacted or data changed within `idle_after_s` (`15.0s`).
+  - `visible_idle_s` (`5.0s`): Pane is visible, no activity for `>= 15.0s`.
+  - `hidden_s` (`10.0s`): Pane/window is not currently focused or attached.
+
+---
+
+## 9. Accessibility, `NO_COLOR` & ASCII Floor
+
+- **`NO_COLOR` Compliance**: When `NO_COLOR` is set (any non-empty value) or `TERM=dumb`, emit zero SGR color codes. Selection remains legible via `cursor` (`▸` / `>`) and reverse-video or bracketed marker if needed.
+- **ASCII Mode**: Activated when `LC_ALL`/`LANG` lacks UTF-8 or `--ascii` / `HERMES_TMUX_ASCII=1` is set. Uses `glyphs.ascii` and `states[*].ascii` exclusively.
+- **Grayscale Floor**: Every operational state **MUST** pass the grayscale check: glyph + 4-char label uniquely identify the state without color.
+
+---
+
+## 10. TestBench Visual & Layout Regression Methodology
+
+Every TUI surface (`hermes_tmux`, `hxmail`, `testbench tui`) **MUST** be testable without a human eyes-on-screen loop:
+
+1. **Deterministic Snapshot Mode**: Support `--once` (or library render-to-buffer entrypoints) fed by real fixture payloads (not mocked happy-path strings).
+2. **Test Matrix**:
+   - **Widths**: `60` (narrow), `80` (standard), `115` (split threshold), `140` (wide).
+   - **Modes**: Unicode + 256-color, Unicode + `NO_COLOR=1`, ASCII + `NO_COLOR=1`.
+   - **Worst-Case Content**: Longest real session/subject names, CJK/emoji wide characters, ANSI/bidi injection payloads, empty lists, failed runs, and stale/orphan processes.
+3. **PTY Integration**: Use TestBench PTY runner to verify keybindings (`j/k/Enter/?/q`), resize reflow (`SIGWINCH`), and `y/N` confirmation gates end-to-end.
+4. **Design Review Checklist** (per `~/.hermes/DESIGN.md`):
+   - **Squint**: Is the primary content/problem obvious at a glance?
+   - **Removal**: Does removing any separator or label improve clarity without losing meaning?
+   - **Grayscale**: Does every state survive with color stripped?
+   - **Real day**: Does it hold on yesterday's actual logs, mail, and process list?

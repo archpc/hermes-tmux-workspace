@@ -22,10 +22,10 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import closemark, env as _env, gate, tmuxio, watch
+from . import closemark, env as _env, gate, registry, tmuxio, watch
 
 WORKERS_WINDOW = watch.OVERVIEW_WINDOW
-AUX_ROLES = ("logs", "tests", "debug", "rea", "mail", "testbench", "processes")
+AUX_ROLES = registry.aux_roles()
 
 
 def testbench_tab_enabled() -> bool:
@@ -802,7 +802,7 @@ def cmd_processes(args) -> int:
         try:
             width = os.get_terminal_size(sys.stdout.fileno()).columns
         except (OSError, ValueError, AttributeError):
-            width = 100
+            width = shutil.get_terminal_size((100, 30)).columns
         snap = proc_mod.collect_processes()
         print(proc_mod.render_processes(
             snap,
@@ -820,6 +820,164 @@ def cmd_processes(args) -> int:
     args.role = "processes"
     args.run = False
     return cmd_aux(args)
+
+
+def cmd_apps(args) -> int:
+    reg = registry.load_registry(include_dropins=True)
+    apps = reg["applications"]
+    if getattr(args, "available", False) and not getattr(args, "all", False):
+        apps = [a for a in apps if a.get("available")]
+
+    payload: Dict[str, object] = {
+        "schema_version": reg["schema_version"],
+        "namespace": reg["namespace"],
+        "applications": apps,
+    }
+    if reg.get("warnings"):
+        payload["warnings"] = reg["warnings"]
+
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    from .tui import components as tui_components
+    from .tui import tokens as tui_tokens
+    from .tui import width as tui_width
+
+    try:
+        width = os.get_terminal_size(sys.stdout.fileno()).columns
+    except (OSError, ValueError, AttributeError):
+        width = shutil.get_terminal_size(fallback=(100, 24)).columns
+    width = max(20, int(width))
+    color = tui_tokens.color_enabled(stream=sys.stdout)
+    ascii_mode = tui_tokens.ascii_enabled()
+    glyphs = tui_tokens.glyphs(ascii_mode)
+
+    title = tui_width.clip(
+        "HERMES ECOSYSTEM APPS (%d)" % len(apps), width, ellipsis=glyphs.ellipsis
+    )
+    print(tui_tokens.sgr(title, fg=tui_tokens.PALETTE.blue, bold=True, enabled=color))
+
+    if not apps:
+        for line in tui_components.render_empty_state(
+            "No matching applications.",
+            hint="Use --all to include unavailable applications.",
+            width=width,
+            color=color,
+            ascii_mode=ascii_mode,
+            palette=tui_tokens.PALETTE,
+        ):
+            print(line)
+    else:
+        columns = [
+            ("ID", 11, "left"),
+            ("WINDOW", 14, "left"),
+            ("MODE", 10, "left"),
+            ("AVAIL", 5, "left"),
+            ("CLI", 22, "left"),
+            ("SUMMARY", None, "left"),
+        ]
+        rows = [
+            [
+                app["id"],
+                app["window"],
+                app["mode"],
+                "yes" if app.get("available") else "no",
+                app.get("cli_command") or "-",
+                app.get("summary") or "",
+            ]
+            for app in apps
+        ]
+        for line in tui_components.render_table(
+            columns,
+            rows,
+            width=width,
+            color=color,
+            ascii_mode=ascii_mode,
+            palette=tui_tokens.PALETTE,
+        ):
+            print(line)
+
+    for warn in reg.get("warnings") or []:
+        print(
+            "warning: %s: %s" % (warn.get("file", "?"), warn.get("error", "")),
+            file=sys.stderr,
+        )
+    return 0
+
+
+def cmd_launch(args) -> int:
+    target = getattr(args, "app", "") or ""
+    app = registry.resolve_app(target)
+    if app is None:
+        known = ", ".join(a["id"] for a in registry.load_registry()["applications"])
+        print(
+            "hermes-tmux: unknown app %r. Known apps: %s" % (target, known),
+            file=sys.stderr,
+        )
+        return 2
+
+    app_id = app["id"]
+    if app.get("aux_role") and app_id in AUX_ROLES:
+        args.role = app_id
+        args.run = False
+        return cmd_aux(args)
+
+    if app_id == "agents":
+        rc = cmd_up(args)
+        if rc != 0:
+            return rc
+        if gate.enabled() and tmuxio.in_tmux():
+            layout = watch.read_layout(tmuxio.session_key())
+            wid = layout.get("workers_window") or ""
+            if wid and tmuxio.window_exists(wid):
+                tmuxio.select_window(wid)
+        return 0
+
+    if not tmuxio.in_tmux():
+        print("hermes-tmux: not inside tmux; run: %s" % app["launch_command"])
+        return 0
+
+    session_id = tmuxio.current_session_id() or ""
+    existing = tmuxio.find_window_by_name(session_id, app["window"]) if session_id else None
+    if existing:
+        tmuxio.select_window(existing["window_id"])
+        print("hermes-tmux: focused %s" % app["window"])
+        return 0
+
+    if app_id == "hermes":
+        shell = os.environ.get("SHELL") or ("/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/sh")
+        if registry.resolve_executable(app["executable"]):
+            cmd = f"exec {app['launch_command']}"
+        else:
+            cmd = (
+                f"printf '%s\\n' {shlex.quote(app['executable'] + ' binary not found on PATH')}; "
+                f"exec {shlex.quote(shell)}"
+            )
+    else:
+        cmd = app["launch_command"]
+
+    rc, out = tmuxio.run(
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{window_id}",
+        "-t",
+        session_id,
+        "-n",
+        app["window"],
+        "-c",
+        str(Path.home()),
+        cmd,
+    )
+    wid = out.strip().splitlines()[-1].strip() if rc == 0 and out.strip() else ""
+    if not wid:
+        print("hermes-tmux: could not open %s" % app["window"], file=sys.stderr)
+        return 1
+    tmuxio.select_window(wid)
+    print("hermes-tmux: opened %s" % app["window"])
+    return 0
 
 
 def cmd_debug_report(args) -> int:
@@ -1434,6 +1592,19 @@ def build_parser() -> argparse.ArgumentParser:
                        help="show only orphan processes")
     procp.add_argument("--tui", action="store_true", help=argparse.SUPPRESS)
     procp.set_defaults(func=cmd_processes)
+
+    appsp = sub.add_parser("apps", help="list canonical ecosystem applications and availability")
+    appsp.add_argument("--json", action="store_true",
+                       help="print application registry as JSON")
+    appsp.add_argument("--all", action="store_true",
+                       help="show all registered applications (including unavailable)")
+    appsp.add_argument("--available", action="store_true",
+                       help="show only applications whose executable is available")
+    appsp.set_defaults(func=cmd_apps)
+
+    launchp = sub.add_parser("launch", help="launch or focus a registered application by id or window")
+    launchp.add_argument("app", help="application id or window name (e.g. processes, hx:processes, mail, agents, hermes)")
+    launchp.set_defaults(func=cmd_launch)
 
     runp = sub.add_parser("run", help="build the workspace, then exec the agent")
     runp.add_argument("args", nargs=argparse.REMAINDER)

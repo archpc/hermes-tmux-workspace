@@ -1,0 +1,293 @@
+{
+  "schema_version": "1.0.0",
+  "namespace": "hx",
+  "applications": [
+    {
+      "id": "hermes",
+      "name": "Hermes",
+      "summary": "Interactive Hermes AI agent session",
+      "window": "Hermes",
+      "cli_subcommand": "run",
+      "executable": "hermes",
+      "launch_command": "hermes",
+      "mode": "standalone",
+      "aux_role": false,
+      "capabilities": [
+        "interactive-chat",
+        "tool-execution",
+        "subagent-delegation"
+      ],
+      "requirements": {
+        "binaries": [
+          "hermes"
+        ],
+        "env": [
+          "HERMES_HOME"
+        ],
+        "platforms": [
+          "darwin",
+          "freebsd",
+          "linux"
+        ]
+      },
+      "help": "Launch the interactive Hermes agent (via Ctrl-b C or `hermes-tmux run`).",
+      "owner_repo": "hermes-agent"
+    },
+    {
+      "id": "agents",
+      "name": "Agents Overview",
+      "summary": "Live subagent delegation overview and worker transcript navigator",
+      "window": "agents",
+      "cli_subcommand": "up",
+      "executable": "hermes-tmux",
+      "launch_command": "hermes-tmux follow",
+      "mode": "permanent",
+      "aux_role": false,
+      "capabilities": [
+        "worker-overview",
+        "transcript-open",
+        "status-json",
+        "review-dispatch"
+      ],
+      "requirements": {
+        "binaries": [
+          "hermes-tmux",
+          "tmux",
+          "python3"
+        ],
+        "env": [
+          "HERMES_HOME",
+          "HERMES_TMUX"
+        ],
+        "platforms": [
+          "darwin",
+          "freebsd",
+          "linux"
+        ]
+      },
+      "help": "Build or repair the tmux workspace and attach the `agents` overview window (`hermes-tmux up` / `hermes-tmux status`).",
+      "owner_repo": "hermes-tmux-workspace"
+    },
+    {
+      "id": "mail",
+      "name": "Mail",
+      "summary": "Terminal mail client and background IMAP/SMTP sync view",
+      "window": "hx:mail",
+      "cli_subcommand": "mail",
+      "executable": "hxmail",
+      "launch_command": "~/.local/bin/hxmail",
+      "mode": "permanent",
+      "aux_role": true,
+      "capabilities": [
+        "tui",
+        "mail-read",
+        "mail-compose",
+        "mail-sync"
+      ],
+      "requirements": {
+        "binaries": [
+          "hxmail"
+        ],
+        "env": [],
+        "platforms": [
+          "darwin",
+          "freebsd",
+          "linux"
+        ]
+      },
+      "help": "Open or focus the `hx:mail` window running `hxmail` (`hermes-tmux mail`).",
+      "owner_repo": "hermes-terminal-env"
+    },
+    {
+      "id": "processes",
+      "name": "Processes",
+      "summary": "Managed process monitor, hierarchy tree, orphan detector, and safe lifecycle controls",
+      "window": "hx:processes",
+      "cli_subcommand": "processes",
+      "executable": "hermes-tmux",
+      "launch_command": "hermes-tmux processes --tui",
+      "mode": "permanent",
+      "aux_role": true,
+      "capabilities": [
+        "tui",
+        "once-snapshot",
+        "json-output",
+        "tree-view",
+        "orphan-filter",
+        "lifecycle-control"
+      ],
+      "requirements": {
+        "binaries": [
+          "hermes-tmux",
+          "hermes",
+          "python3"
+        ],
+        "env": [
+          "HERMES_HOME"
+        ],
+        "platforms": [
+          "darwin",
+          "freebsd",
+          "linux"
+        ]
+      },
+      "help": "Open or focus `hx:processes`, or inspect process state via `--once`, `--json`, `--tree`, `--orphans`.",
+      "owner_repo": "hermes-tmux-workspace"
+    },
+    {
+      "id": "testbench",
+      "name": "TestBench",
+      "summary": "Interactive TestBench suite runner and artifact inspector",
+      "window": "hx:testbench",
+      "cli_subcommand": "testbench",
+      "executable": "testbench",
+      "launch_command": "~/.local/bin/testbench tui",
+      "mode": "on-demand",
+      "aux_role": true,
+      "capabilities": [
+        "tui",
+        "suite-runner",
+        "artifact-inspector",
+        "visual-regression"
+      ],
+      "requirements": {
+        "binaries": [
+          "testbench"
+        ],
+        "env": [
+          "TESTBENCH_HOME"
+        ],
+        "platforms": [
+          "darwin",
+          "freebsd",
+          "linux"
+        ]
+      },
+      "help": "Open or focus the `hx:testbench` window running `testbench tui` (`hermes-tmux testbench`). Opt out with `HERMES_TMUX_TESTBENCH=0`.",
+      "owner_repo": "hermes-testbench"
+    },
+    {
+      "id": "logs",
+      "name": "Agent Logs",
+      "summary": "Live tail of the active Hermes agent log",
+      "window": "hx:logs",
+      "cli_subcommand": "logs",
+      "executable": "tail",
+      "launch_command": "tail -n 200 -F $HERMES_HOME/logs/agent.log",
+      "mode": "on-demand",
+      "aux_role": true,
+      "capabilities": [
+        "log-tail"
+      ],
+      "requirements": {
+        "binaries": [
+          "tail"
+        ],
+        "env": [
+          "HERMES_HOME"
+        ],
+        "platforms": [
+          "darwin",
+          "freebsd",
+          "linux"
+        ]
+      },
+      "help": "Open or focus the `hx:logs` pane tailing `$HERMES_HOME/logs/agent.log` (`hermes-tmux logs`).",
+      "owner_repo": "hermes-tmux-workspace"
+    },
+    {
+      "id": "tests",
+      "name": "Test Runner",
+      "summary": "Workspace test suite runner and recorded test log viewer",
+      "window": "hx:tests",
+      "cli_subcommand": "tests",
+      "executable": "hermes-tmux",
+      "launch_command": "hermes-tmux tests --run",
+      "mode": "on-demand",
+      "aux_role": true,
+      "capabilities": [
+        "test-run",
+        "test-log-view"
+      ],
+      "requirements": {
+        "binaries": [
+          "hermes-tmux",
+          "python3",
+          "testbench"
+        ],
+        "env": [
+          "HERMES_HOME",
+          "TESTBENCH_HOME"
+        ],
+        "platforms": [
+          "darwin",
+          "freebsd",
+          "linux"
+        ]
+      },
+      "help": "Open `hx:tests` to view the last recorded run, or pass `--run` to execute the suite and record `tests.log`.",
+      "owner_repo": "hermes-tmux-workspace"
+    },
+    {
+      "id": "debug",
+      "name": "Workspace Debug",
+      "summary": "Environment, window, pane ownership, and coordinator diagnostics",
+      "window": "hx:debug",
+      "cli_subcommand": "debug",
+      "executable": "hermes-tmux",
+      "launch_command": "hermes-tmux debug-report",
+      "mode": "on-demand",
+      "aux_role": true,
+      "capabilities": [
+        "diagnostics",
+        "ownership-audit"
+      ],
+      "requirements": {
+        "binaries": [
+          "hermes-tmux",
+          "tmux",
+          "python3"
+        ],
+        "env": [
+          "HERMES_HOME",
+          "HERMES_TMUX"
+        ],
+        "platforms": [
+          "darwin",
+          "freebsd",
+          "linux"
+        ]
+      },
+      "help": "Open `hx:debug` with live environment variables and `hermes-tmux debug-report` output.",
+      "owner_repo": "hermes-tmux-workspace"
+    },
+    {
+      "id": "rea",
+      "name": "REA",
+      "summary": "Research & Evidence Analysis CLI inspection pane",
+      "window": "hx:rea",
+      "cli_subcommand": "rea",
+      "executable": "rea",
+      "launch_command": "rea --version",
+      "mode": "on-demand",
+      "aux_role": true,
+      "capabilities": [
+        "evidence-analysis",
+        "cli-inspect"
+      ],
+      "requirements": {
+        "binaries": [
+          "rea"
+        ],
+        "env": [],
+        "platforms": [
+          "darwin",
+          "freebsd",
+          "linux"
+        ]
+      },
+      "help": "Open or focus `hx:rea` showing installed REA binary status and an interactive shell (`hermes-tmux rea`).",
+      "owner_repo": "rea"
+    }
+  ]
+}

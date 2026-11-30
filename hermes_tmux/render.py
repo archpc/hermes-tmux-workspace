@@ -22,6 +22,8 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import labels
+from .tui import sanitize as _tui_sanitize
+from .tui.tokens import PALETTE
 
 STALL_AFTER_S = 600  # 10 minutes; display-only, never a failure claim
 #: A failure nobody looked at stops asking for attention after this long. An
@@ -63,7 +65,7 @@ def _as_text(value: Any) -> str:
 
 def _clean(value: Any) -> str:
     """Collapse every run of whitespace/control characters to a single space."""
-    text = _CTRL_RE.sub(" ", _as_text(value))
+    text = _tui_sanitize.defuse(_as_text(value))
     return " ".join(text.split())
 
 
@@ -393,7 +395,7 @@ def _tab_segment(worker: Any, tabs: Optional[Dict[str, Any]],
     index = (tabs or {}).get(str(getattr(worker, "key", "")))
     if index in (None, ""):
         return []
-    return [(("  " if spaced else "") + "tab %s" % index, (_fg(39),))]
+    return [(("  " if spaced else "") + "tab %s" % index, (_fg(PALETTE.blue),))]
 
 
 def _meta(parts: Iterable[str], ascii_mode: bool) -> str:
@@ -430,7 +432,7 @@ def _title_line(pen: _Pen, worker: Any, kind: str, tabs: Optional[Dict[str, Any]
     room = pen.width - 4 - prefix_w - sum(labels.cell_width(t) for t, _ in right) - (2 if right else 0)
     colour = labels.colour(kind) if glyph_colour is None else glyph_colour
     if selected:
-        lead = ("> " if ascii_mode else "\u25b8 ", (BOLD, _fg(39)))
+        lead = ("> " if ascii_mode else "\u25b8 ", (BOLD, _fg(PALETTE.blue)))
         t_codes = tuple(dict.fromkeys(title_codes + (BOLD,)))
     else:
         lead = ("  ", ())
@@ -463,7 +465,7 @@ def _running_rows(pen: _Pen, worker: Any, now: datetime,
         parts.append("last %s" % _humanise(quiet_s))
     if wide and tools:
         parts.append("%d tool%s" % (tools, "" if tools == 1 else "s"))
-    left: List[Tuple[str, Tuple[str, ...]]] = [(detail_lead + _meta(parts, ascii_mode), (_fg(244),))]
+    left: List[Tuple[str, Tuple[str, ...]]] = [(detail_lead + _meta(parts, ascii_mode), (_fg(PALETTE.dim),))]
     show_key = pen.width >= 72 or (selected and pen.width >= 54)
     key = _key_label(worker) if show_key else ""
     note = _review_note(worker)
@@ -481,14 +483,14 @@ def _running_rows(pen: _Pen, worker: Any, now: datetime,
     last_tool = _clean(getattr(worker, "last_tool", None))
     if kind == "stall":
         quiet = _humanise(quiet_s) if (quiet_s is not None and quiet_s >= 0) else "?"
-        left.append((sep + "no output for %s" % quiet, (_fg(214),)))
+        left.append((sep + "no output for %s" % quiet, (_fg(PALETTE.amber),)))
     elif _error_pending(worker):
         err_prefix = "last call failed: "
         if room > len(err_prefix) + 2:
             err_text = err_prefix + _fit(call or "?", room - len(err_prefix), ascii_mode)
         else:
             err_text = _fit(err_prefix + (call or "?"), room, ascii_mode)
-        left.append((sep + err_text, (_fg(203),)))
+        left.append((sep + err_text, (_fg(PALETTE.red),)))
     elif phase == "tool":
         if call:
             left.append((sep + _fit(call, room, ascii_mode), ()))
@@ -506,7 +508,7 @@ def _running_rows(pen: _Pen, worker: Any, now: datetime,
     elif call:
         left.append((sep + _fit(call, room, ascii_mode), ()))
     if note_seg:
-        left.append((note_seg, (_fg(244),)))
+        left.append((note_seg, (_fg(PALETTE.dim),)))
     pen.split(left, [(key, (_fg(243),))] if key else [])
 
 
@@ -528,14 +530,14 @@ def _attention_rows(pen: _Pen, worker: Any, now: datetime,
         parts += [labels.model_short(getattr(worker, "model", None)), _key_label(worker)]
     elif selected and pen.width >= 54:
         parts.append(_key_label(worker))
-    pen.line(("    " + _fit(_meta(parts, ascii_mode), pen.width - 4, ascii_mode), (_fg(214),)))
+    pen.line(("    " + _fit(_meta(parts, ascii_mode), pen.width - 4, ascii_mode), (_fg(PALETTE.amber),)))
     error = labels.error_text(getattr(worker, "last_error", None))
     if error:
-        pen.line(("    " + _fit(error, pen.width - 4, ascii_mode), (_fg(203),)))
+        pen.line(("    " + _fit(error, pen.width - 4, ascii_mode), (_fg(PALETTE.red),)))
     said = _excerpt(getattr(worker, "last_message", None))
     if said:
         lead = "    last report: "
-        pen.line((lead, (_fg(244),)),
+        pen.line((lead, (_fg(PALETTE.dim),)),
                  (_fit(said, pen.width - len(lead), ascii_mode), ()))
 
 
@@ -546,20 +548,20 @@ def _recent_rows(pen: _Pen, worker: Any, now: datetime, tabs: Optional[Dict[str,
     reason = _clean(getattr(worker, "exit_reason", None)).lower()
     cut_short = kind == "done" and reason not in ("", "completed", "done", "success")
     _title_line(pen, worker, kind, tabs, ascii_mode,
-                right=[(_ago(worker, now), (_fg(244),))], title_codes=(),
-                glyph_colour=214 if cut_short else None, selected=selected, prefix=prefix)
+                right=[(_ago(worker, now), (_fg(PALETTE.dim),))], title_codes=(),
+                glyph_colour=PALETTE.amber if cut_short else None, selected=selected, prefix=prefix)
     if not detail:
         return
     sep = " | " if ascii_mode else " \u00b7 "
     parts = [labels.duration(_ran_for(worker))]
     if pen.width >= 72:
         parts.append(labels.model_short(getattr(worker, "model", None)))
-    left: List[Tuple[str, Tuple[str, ...]]] = [(detail_lead + _meta(parts, ascii_mode), (_fg(244),))]
+    left: List[Tuple[str, Tuple[str, ...]]] = [(detail_lead + _meta(parts, ascii_mode), (_fg(PALETTE.dim),))]
     if (cut_short or kind == "fail") and reason:
-        left.append((sep + reason, (_fg(214),)))
+        left.append((sep + reason, (_fg(PALETTE.amber),)))
     note = _review_note(worker)
     if note:
-        left.append((sep + note, (_fg(244),)))
+        left.append((sep + note, (_fg(PALETTE.dim),)))
     # What came out of it, in the worker's words: the line that makes a row a
     # task instead of a table entry.
     said = _excerpt(getattr(worker, "summary", None) or getattr(worker, "last_message", None))
@@ -577,22 +579,22 @@ def _header(pen: _Pen, counts: Dict[str, int], session_label: str, ascii_mode: b
     left: List[Tuple[str, Tuple[str, ...]]] = [("  HERMES AGENTS", (BOLD,))]
     label = _clean(session_label)
     if label and pen.width >= 70:
-        left.append((sep + label, (_fg(244),)))
+        left.append((sep + label, (_fg(PALETTE.dim),)))
     right: List[Tuple[str, Tuple[str, ...]]] = []
     if counts["running"]:
-        right.append(("%d running" % counts["running"], (BOLD, _fg(114))))
+        right.append(("%d running" % counts["running"], (BOLD, _fg(PALETTE.green))))
     if counts.get("stalled"):
         if right:
-            right.append((sep, (_fg(244),)))
-        right.append(("%d stalled" % counts["stalled"], (BOLD, _fg(214))))
+            right.append((sep, (_fg(PALETTE.dim),)))
+        right.append(("%d stalled" % counts["stalled"], (BOLD, _fg(PALETTE.amber))))
     if counts["attention"]:
         if right:
-            right.append((sep, (_fg(244),)))
+            right.append((sep, (_fg(PALETTE.dim),)))
         words = "need%s attention" % ("s" if counts["attention"] == 1 else "") \
             if pen.width >= 70 else "attention"
-        right.append(("%d %s" % (counts["attention"], words), (BOLD, _fg(203))))
+        right.append(("%d %s" % (counts["attention"], words), (BOLD, _fg(PALETTE.red))))
     if not right:
-        right.append(("idle", (_fg(244),)))
+        right.append(("idle", (_fg(PALETTE.dim),)))
     pen.split(left, right)
 
 
@@ -607,7 +609,7 @@ def _centre(lines: List[str], width: int, content: int) -> List[str]:
 
 def _section(pen: _Pen, name: str) -> None:
     pen.blank()
-    pen.line(("  " + name, (_fg(244),)))
+    pen.line(("  " + name, (_fg(PALETTE.dim),)))
 
 
 def _controls_footer(
@@ -647,7 +649,7 @@ def _controls_footer(
     segs: List[Tuple[str, Tuple[str, ...]]] = [("  ", ())]
     col = 3  # 1-based column after leading 2 spaces
     boxes: Dict[str, Tuple[int, int, int]] = {}
-    btn_codes: Tuple[str, ...] = (_fg(39),) if has_workers else (_fg(243),)
+    btn_codes: Tuple[str, ...] = (_fg(PALETTE.blue),) if has_workers else (_fg(243),)
     for idx, (action, label) in enumerate(items):
         if idx:
             segs.append(("  ", ()))
@@ -665,7 +667,7 @@ def _controls_footer(
         pen.line(*segs)
     msg = _clean(status_message)
     if msg:
-        msg_codes = (_fg(203),) if status_error else (_fg(246),)
+        msg_codes = (_fg(PALETTE.red),) if status_error else (_fg(246),)
         pen.line(("  " + _fit(msg, max(1, pen.width - 2), ascii_mode=True), msg_codes))
     return boxes
 
@@ -806,7 +808,7 @@ def render(
                 if g_idx:
                     pen.blank()
                 batch_idx = len(pen.lines)
-                pen.line(("  %s%s%d tasks" % (did, sep, len(items)), (_fg(244),)))
+                pen.line(("  %s%s%d tasks" % (did, sep, len(items)), (_fg(PALETTE.dim),)))
                 for idx, worker in enumerate(items):
                     is_last = idx == len(items) - 1
                     branch = ("`- " if is_last else "|- ") if ascii_mode else ("\u2514\u2500 " if is_last else "\u251c\u2500 ")
@@ -884,7 +886,7 @@ def render(
                     if spaced and g_idx:
                         pen.blank()
                     batch_idx = len(pen.lines)
-                    pen.line(("  %s%s%d tasks" % (did, sep, len(items)), (_fg(244),)))
+                    pen.line(("  %s%s%d tasks" % (did, sep, len(items)), (_fg(PALETTE.dim),)))
                     for idx, worker in enumerate(items):
                         is_last = idx == len(items) - 1
                         branch = ("`- " if is_last else "|- ") if ascii_mode else ("\u2514\u2500 " if is_last else "\u251c\u2500 ")
@@ -977,12 +979,12 @@ def render_empty(*, width: int = 110, height: Optional[int] = None,
     headline = _clean(note)
     root = _clean(live_root) or "(unknown)"
     if headline:
-        pen.line(("  " + headline, (BOLD, _fg(203))))
+        pen.line(("  " + headline, (BOLD, _fg(PALETTE.red))))
         pen.line(("  this is a reader failure, not an empty workspace", ()))
     else:
         pen.line(("  No delegations yet.", ()))
         pen.line(("  When Hermes delegates work, each worker gets its own tab here "
-                  "and a row on this page.", (_fg(244),)))
+                  "and a row on this page.", (_fg(PALETTE.dim),)))
     pen.blank()
     pen.line(("  live root: " + root, (_fg(243),)))
     control_boxes: Dict[str, Tuple[int, int, int]] = {}

@@ -1,0 +1,100 @@
+{
+  "schema_version": "1.0.0",
+  "palette": {
+    "primary": null,
+    "dim": 244,
+    "grey": 240,
+    "blue": 39,
+    "green": 114,
+    "amber": 214,
+    "red": 203,
+    "selected_bg": 238
+  },
+  "glyphs": {
+    "unicode": {
+      "cursor": "▸",
+      "rule": "│",
+      "hrule": "─",
+      "tree_mid": "├─ ",
+      "tree_last": "└─ ",
+      "tree_pipe": "│  ",
+      "ok": "✓"
+    },
+    "ascii": {
+      "cursor": ">",
+      "rule": "|",
+      "hrule": "-",
+      "tree_mid": "|- ",
+      "tree_last": "\\- ",
+      "tree_pipe": "|  ",
+      "ok": "+"
+    }
+  },
+  "states": {
+    "healthy": {
+      "unicode": "●",
+      "ascii": "*",
+      "color": "green",
+      "label": "RUN "
+    },
+    "starting": {
+      "unicode": "◌",
+      "ascii": "+",
+      "color": "blue",
+      "label": "STRT"
+    },
+    "draining": {
+      "unicode": "◔",
+      "ascii": "~",
+      "color": "amber",
+      "label": "DRN "
+    },
+    "stale": {
+      "unicode": "◐",
+      "ascii": "~",
+      "color": "amber",
+      "label": "STAL"
+    },
+    "orphan": {
+      "unicode": "▲",
+      "ascii": "!",
+      "color": "amber",
+      "label": "ORPH"
+    },
+    "unhealthy": {
+      "unicode": "✗",
+      "ascii": "x",
+      "color": "red",
+      "label": "UNHL"
+    },
+    "exited": {
+      "unicode": "○",
+      "ascii": "o",
+      "color": "dim",
+      "label": "EXIT"
+    },
+    "unknown": {
+      "unicode": "·",
+      "ascii": ".",
+      "color": "dim",
+      "label": "UNKN"
+    }
+  },
+  "layout": {
+    "bands": [
+      "title",
+      "body",
+      "hints",
+      "minibuffer"
+    ],
+    "split_min_width": 115,
+    "max_measure_prose": 90
+  },
+  "polling": {
+    "pending_s": 0.5,
+    "visible_active_s": 2.0,
+    "visible_idle_s": 5.0,
+    "idle_after_s": 15.0,
+    "hidden_s": 10.0
+  }
+}

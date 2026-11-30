@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import os
 import re
-import unicodedata
 from typing import Any, Dict, Iterable, Optional, Tuple
+
+from .tui import sanitize as _tui_sanitize
+from .tui import tokens as _tui_tokens
+from .tui import width as _tui_width
 
 #: Longest window name. The status line shows less of it when space is short.
 TAB_LABEL_WIDTH = 28
@@ -21,27 +24,14 @@ _CLAUSE_BREAKS = (". ", " \u2014 ", " -- ", " - ", ": ", "\n")
 _DATE_SUFFIX = re.compile(r"-\d{4,8}$")
 _WS = re.compile(r"\s+")
 _CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-#: A complete terminal escape sequence: CSI, OSC, DCS/SOS/PM/APC, or a short
-#: two-character escape. An unterminated OSC/DCS swallows the rest of the line:
-#: there is no way to show the remainder safely.
-_ESCAPE_SEQ = re.compile(
-    r"\x1b(?:\[[0-?]*[ -/]*[@-~]"
-    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)?"
-    r"|[PX^_][^\x1b]*(?:\x1b\\)?"
-    r"|[@-_])"
-)
-#: C0 (except tab), DEL and C1 controls, and the bidi overrides that reorder
-#: what a reader sees without changing the bytes.
-_CTRL_ALL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-_BIDI = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 #: state -> (unicode glyph, ascii glyph, 256-colour index, word)
 _STATES: Dict[str, Tuple[str, str, int, str]] = {
-    "run": ("\u25cf", "*", 114, "RUNNING"),
-    "stall": ("\u25d0", "~", 214, "SILENT"),
-    "done": ("\u2713", "+", 244, "DONE"),
-    "fail": ("\u2717", "x", 203, "FAILED"),
-    "other": ("\u00b7", ".", 244, "UNKNOWN"),
+    "run": ("\u25cf", "*", _tui_tokens.PALETTE.green, "RUNNING"),
+    "stall": ("\u25d0", "~", _tui_tokens.PALETTE.amber, "SILENT"),
+    "done": ("\u2713", "+", _tui_tokens.PALETTE.dim, "DONE"),
+    "fail": ("\u2717", "x", _tui_tokens.PALETTE.red, "FAILED"),
+    "other": ("\u00b7", ".", _tui_tokens.PALETTE.dim, "UNKNOWN"),
 }
 
 
@@ -97,16 +87,13 @@ def clean(value: Any) -> str:
 def defuse(value: Any) -> str:
     """Make transcript text inert before it reaches a terminal.
 
-    The file is untrusted input: a tool result, a quoted file, or a model can
-    put ESC sequences in it. A raw OSC 52 writes the reader's clipboard, OSC 8
-    forges a link, CSI moves the cursor or clears the screen, and bidi controls
-    reorder what is displayed without changing what is stored. Escape sequences
-    become a space, other C0/C1 controls become a space, bidi controls are
-    dropped. Tabs survive; ``clean`` is still the one-line normaliser.
+    Delegates to ``hermes_tmux.tui.sanitize.defuse`` with space replacement for
+    escape sequences and C0/C1 controls (dropping bidi/invisible format chars)
+    so 7-bit/8-bit escapes are stripped consistently while preserving word
+    boundaries in transcripts. Tabs and newlines survive; ``clean`` is still
+    the one-line normaliser.
     """
-    text = _ESCAPE_SEQ.sub(" ", _text(value))
-    text = _CTRL_ALL.sub(" ", text)
-    return _BIDI.sub("", text)
+    return _tui_sanitize.defuse(value, replacement=" ")
 
 
 def title(goal: Any) -> str:
@@ -123,67 +110,23 @@ def title(goal: Any) -> str:
     return text or "(no goal recorded)"
 
 
-_TRAILING = {"and", "or", "of", "the", "a", "an", "to", "for", "in", "on", "with",
-             "at", "by", "from", "that", "then"}
-
-
-def _char_cells(ch: str) -> int:
-    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
-        return 0
-    if unicodedata.east_asian_width(ch) in ("W", "F"):
-        return 2
-    return 1
-
-
 def cell_width(text: str) -> int:
     """Display columns ``text`` occupies in a monospace terminal."""
-    if not text:
-        return 0
-    if text.isascii():
-        return len(text)
-    return sum(_char_cells(ch) for ch in text)
+    return _tui_width.cell_width(text)
 
 
 def take_cells(text: str, max_cells: int) -> str:
     """Longest prefix of ``text`` occupying at most ``max_cells`` terminal columns."""
-    if max_cells <= 0 or not text:
-        return ""
-    if text.isascii():
-        return text[:max_cells]
-    used = 0
-    out = []
-    for ch in text:
-        w = _char_cells(ch)
-        if used + w > max_cells:
-            break
-        used += w
-        out.append(ch)
-    return "".join(out)
+    return _tui_width.take_cells(text, max_cells)
 
 
 def clip(text: str, width: int, ellipsis: str = "\u2026") -> str:
     """Clip to ``width`` display columns, at a word boundary when one is close."""
     if width <= 0:
         return ""
-    if cell_width(text) <= width:
-        return text
-    ell_w = cell_width(ellipsis)
-    if width <= ell_w:
+    if width <= cell_width(ellipsis):
         return take_cells(text, width)
-    room = width - ell_w
-    prefix = take_cells(text, room)
-    # Include one lookahead space if the next char right after `prefix` is a space
-    next_is_space = len(text) > len(prefix) and text[len(prefix)] == " "
-    cut = len(prefix) if next_is_space else prefix.rfind(" ")
-    # A boundary that throws away more than half of the room wastes the label
-    # on a short stub; cut mid-word instead.
-    if cut < 0 or cell_width(prefix[:cut]) < room // 2:
-        return prefix.rstrip(" ,;:-") + ellipsis
-    words = prefix[:cut].split(" ")
-    # "Audit shell-startup and..." says less than "Audit shell-startup...".
-    while len(words) > 1 and words[-1].lower() in _TRAILING:
-        words.pop()
-    return " ".join(words).rstrip(" ,;:-") + ellipsis
+    return _tui_width.clip(text, width, ellipsis)
 
 
 def _label_words(goal: Any) -> list:
