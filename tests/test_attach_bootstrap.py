@@ -50,7 +50,10 @@ CONFIG = "/dev/null"
 AGENTS = "agents"
 MAIL = "hx:mail"
 TESTBENCH = "hx:testbench"
-PERMANENT_TABS = (AGENTS, MAIL)
+AGENTS = "agents"
+MAIL = "hx:mail"
+PROCESSES = "hx:processes"
+PERMANENT_TABS = (AGENTS, MAIL, PROCESSES)
 BOOTSTRAP = "hx:bootstrap"
 
 
