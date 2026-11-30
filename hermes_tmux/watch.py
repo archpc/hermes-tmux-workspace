@@ -33,9 +33,9 @@ import shlex
 import sys
 import time
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from . import tmuxio
+from . import tmuxio, tui
 from .gate import enabled
 
 STATE_DIR_NAME = "hermes-tmux"
@@ -248,7 +248,9 @@ class WatchSet:
         self._file_inos: Dict[str, Tuple[int, int]] = {}
         self.signal_woke: bool = False
         self.stdin_ready: bool = False
+        self.wakeup_ready: bool = False
         self._stdin_fd: Optional[int] = None
+        self._task_wake_fd: Optional[int] = None
         self.fired_fds: set = set()
 
     def close(self) -> None:
@@ -397,12 +399,37 @@ class WatchSet:
         except (OSError, ValueError):
             pass
 
+    def watch_wakeup(self, fd: int) -> None:
+        """Watch a non-blocking pipe read fd for background task wakeups."""
+        try:
+            self.kq.control(
+                [select.kevent(fd, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD)],
+                0, 0,
+            )
+            self._task_wake_fd = fd
+        except (OSError, ValueError):
+            self._task_wake_fd = None
+
+    def unwatch_wakeup(self) -> None:
+        fd = self._task_wake_fd
+        self._task_wake_fd = None
+        if fd is None:
+            return
+        try:
+            self.kq.control(
+                [select.kevent(fd, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_DELETE)],
+                0, 0,
+            )
+        except (OSError, ValueError):
+            pass
+
     def clear_fired(self) -> None:
         self.fired_fds.clear()
 
     def wait(self, timeout: Optional[float]) -> int:
         self.signal_woke = False
         self.stdin_ready = False
+        self.wakeup_ready = False
         try:
             events = self.kq.control(None, 64, timeout)
         except OSError as exc:
@@ -414,6 +441,8 @@ class WatchSet:
             self.fired_fds.add(ev.ident)
             if self._stdin_fd is not None and ev.ident == self._stdin_fd and ev.filter == select.KQ_FILTER_READ:
                 self.stdin_ready = True
+            if self._task_wake_fd is not None and ev.ident == self._task_wake_fd and ev.filter == select.KQ_FILTER_READ:
+                self.wakeup_ready = True
         self.signal_woke = self._drain_wake()
         return len(events)
 
@@ -422,6 +451,8 @@ class WatchSet:
         deadline = time.monotonic() + max_wait
         while time.monotonic() < deadline:
             if not self.wait(quiet_for):
+                return
+            if self.stdin_ready or self.wakeup_ready or self.signal_woke:
                 return
 
 
@@ -1381,6 +1412,163 @@ def _hit_control(hit_map: Dict, col: int, row: int) -> Optional[str]:
     return None
 
 
+_FOLLOW_TMUX_PROBE_INTERVAL_S = 2.0
+
+
+def _drain_fd(fd: Optional[int]) -> bool:
+    if fd is None:
+        return False
+    drained = False
+    while True:
+        try:
+            chunk = os.read(fd, 512)
+            if not chunk:
+                break
+            drained = True
+        except BlockingIOError:
+            break
+        except OSError:
+            break
+    return drained
+
+
+class _PaneProbeCache:
+    """Throttles synchronous tmux pane_exists / pane_size subprocess probes."""
+
+    def __init__(self, pane_id: str, probe_interval_s: float = _FOLLOW_TMUX_PROBE_INTERVAL_S) -> None:
+        self.pane_id = pane_id
+        self.probe_interval_s = float(probe_interval_s)
+        self.last_exists_at: Optional[float] = None
+        self.last_size_at: Optional[float] = None
+        self.size: Optional[Tuple[int, int]] = None
+        self.size_dirty: bool = True
+
+    def invalidate_size(self) -> None:
+        self.size_dirty = True
+
+    def check_exists(
+        self,
+        now: float,
+        exists_fn: Optional[Callable[[str], bool]] = None,
+    ) -> bool:
+        if not self.pane_id:
+            return True
+        if self.last_exists_at is None or (now - self.last_exists_at) >= self.probe_interval_s:
+            self.last_exists_at = now
+            fn = tmuxio.pane_exists if exists_fn is None else exists_fn
+            return bool(fn(self.pane_id))
+        return True
+
+    def get_size(
+        self,
+        now: float,
+        size_fn: Optional[Callable[[str], Tuple[int, int]]] = None,
+    ) -> Optional[Tuple[int, int]]:
+        if not self.pane_id:
+            return None
+        if (
+            self.size is None
+            or self.size_dirty
+            or self.last_size_at is None
+            or (now - self.last_size_at) >= self.probe_interval_s
+        ):
+            fn = tmuxio.pane_size if size_fn is None else size_fn
+            self.size = fn(self.pane_id)
+            self.last_size_at = now
+            self.size_dirty = False
+        return self.size
+
+
+class FollowActionController:
+    """Non-blocking background action dispatcher for ``run_follow``."""
+
+    def __init__(
+        self,
+        *,
+        runner: Optional[tui.BackgroundTaskRunner] = None,
+        on_complete: Optional[Callable[[], None]] = None,
+        open_tab_fn: Optional[Callable[..., Tuple[bool, str]]] = None,
+        transcript_action_fn: Optional[Callable[..., Tuple[bool, str, Optional[Path]]]] = None,
+        home: Optional[Path] = None,
+        key: Optional[str] = None,
+    ) -> None:
+        self.runner = runner if runner is not None else tui.BackgroundTaskRunner(
+            max_workers=2,
+            on_complete=on_complete,
+        )
+        self._open_tab_fn = open_tab_fn
+        self._transcript_action_fn = transcript_action_fn
+        self.home = home
+        self.key = key
+
+    def submit(
+        self,
+        act_name: str,
+        act_target: Optional[str],
+        *,
+        now: Optional[float] = None,
+    ) -> Tuple[str, bool, float]:
+        t = time.monotonic() if now is None else float(now)
+        if not act_target:
+            return "No worker selected", True, t + 5.0
+        if act_name == "tab":
+            def _run_tab() -> Tuple[bool, str]:
+                if self._open_tab_fn is not None:
+                    return self._open_tab_fn(act_target, home=self.home, key=self.key)
+                from . import cli as cli_mod
+                return cli_mod.open_worker_tab(act_target, home=self.home, key=self.key)
+
+            gen = self.runner.submit("open_tab", _run_tab, kind="read", dedupe=True)
+            if gen is None:
+                return "Action already in progress", False, t + 2.0
+            return "Opening tab...", False, t + 10.0
+
+        def _run_transcript() -> Tuple[bool, str, Optional[Path]]:
+            if self._transcript_action_fn is not None:
+                return self._transcript_action_fn(act_name, ref=act_target, home=self.home)
+            from . import transcript as transcript_mod
+            return transcript_mod.run_transcript_action(act_name, ref=act_target, home=self.home)
+
+        gen = self.runner.submit("transcript", _run_transcript, kind="read", dedupe=True)
+        if gen is None:
+            return "Action already in progress", False, t + 2.0
+        busy_msg = {
+            "copy": "Copying...",
+            "finder": "Opening Finder...",
+        }.get(act_name, "Exporting...")
+        return busy_msg, False, t + 10.0
+
+    def drain_results(
+        self,
+        *,
+        now: Optional[float] = None,
+    ) -> Optional[Tuple[str, bool, float]]:
+        results = self.runner.drain()
+        if not results:
+            return None
+        t = time.monotonic() if now is None else float(now)
+        latest: Optional[Tuple[str, bool, float]] = None
+        for res in results:
+            if res.slot == "open_tab":
+                if res.ok:
+                    ok, msg = res.value
+                    latest = (msg, not ok, t + 4.0)
+                else:
+                    msg = f"Tab failed: {res.error}" if res.error else "Tab failed"
+                    latest = (msg, True, t + 5.0)
+            elif res.slot == "transcript":
+                if res.ok:
+                    ok, msg, _exported = res.value
+                    latest = (msg, not ok, t + 6.0)
+                else:
+                    msg = f"Transcript failed: {res.error}" if res.error else "Transcript failed"
+                    latest = (msg, True, t + 6.0)
+        return latest
+
+    def shutdown(self, timeout_s: float = 0.05) -> None:
+        self.runner.shutdown(timeout_s=timeout_s)
+
+
 def run_follow(home: Optional[Path] = None, key: Optional[str] = None) -> int:
     """Pane-side display loop: redraw when the live root or layout changes."""
     if not enabled():
@@ -1399,7 +1587,6 @@ def run_follow(home: Optional[Path] = None, key: Optional[str] = None) -> int:
         interactive_tty,
         quiet_tty,
         read_stdin_nonblocking,
-        run_transcript_action,
     )
     restore = lambda: None
     stdin_fd: Optional[int] = None
@@ -1415,6 +1602,34 @@ def run_follow(home: Optional[Path] = None, key: Optional[str] = None) -> int:
         watcher.watch_stdin(stdin_fd)
     # A resized pane is redrawn at its new size at once, not on the next wake.
     watcher.wake_on_signal(signal.SIGWINCH)
+
+    task_r: Optional[int] = None
+    task_w: Optional[int] = None
+    try:
+        task_r, task_w = os.pipe()
+        os.set_blocking(task_r, False)
+        os.set_blocking(task_w, False)
+        watcher.watch_wakeup(task_r)
+    except OSError:
+        for _fd in (task_r, task_w):
+            if _fd is not None:
+                try:
+                    os.close(_fd)
+                except OSError:
+                    pass
+        task_r = None
+        task_w = None
+
+    def _notify_task() -> None:
+        if task_w is None:
+            return
+        try:
+            os.write(task_w, b"x")
+        except OSError:
+            pass
+
+    actions = FollowActionController(on_complete=_notify_task, home=home, key=key)
+    probe_cache = _PaneProbeCache(pane_id)
 
     def _stop(*_args):
         raise KeyboardInterrupt
@@ -1435,15 +1650,15 @@ def run_follow(home: Optional[Path] = None, key: Optional[str] = None) -> int:
     last_pass_mono = 0.0
     try:
         while True:
-            if pane_id and not tmuxio.pane_exists(pane_id):
-                return 0
             now_mono = time.monotonic()
+            if not probe_cache.check_exists(now_mono):
+                return 0
             if status_message and status_until > 0.0 and now_mono >= status_until:
                 status_message = ""
                 status_error = False
                 status_until = 0.0
             last_pass_mono = now_mono
-            size = tmuxio.pane_size(pane_id) if pane_id else None
+            size = probe_cache.get_size(now_mono)
             show_controls = bool(pane_id)
             text = compose_for_pane(
                 home, session_label, pane_id, key, size=size,
@@ -1478,6 +1693,14 @@ def run_follow(home: Optional[Path] = None, key: Optional[str] = None) -> int:
             if status_message and status_until > 0.0:
                 timeout = min(timeout, max(0.1, status_until - time.monotonic()))
             fired = watcher.wait(timeout)
+            if watcher.signal_woke:
+                last_drawn = None  # SIGWINCH: force immediate redraw at new size
+                probe_cache.invalidate_size()
+            if watcher.wakeup_ready:
+                _drain_fd(task_r)
+            task_update = actions.drain_results()
+            if task_update is not None:
+                status_message, status_error, status_until = task_update
             if watcher.stdin_ready and stdin_fd is not None:
                 raw_in, eof = read_stdin_nonblocking(stdin_fd)
                 if eof:
@@ -1523,36 +1746,9 @@ def run_follow(home: Optional[Path] = None, key: Optional[str] = None) -> int:
                                 status_until = 0.0
                 if pending_action is not None:
                     act_name, act_target = pending_action
-                    if not act_target:
-                        status_message = "No worker selected"
-                        status_error = True
-                        status_until = time.monotonic() + 5.0
-                    elif act_name == "tab":
-                        from . import cli as cli_mod
-                        ok, msg = cli_mod.open_worker_tab(act_target, home=home, key=key)
-                        status_message = msg
-                        status_error = not ok
-                        status_until = time.monotonic() + 4.0
-                    else:
-                        busy_msg = "Copying transcript..." if act_name == "copy" else "Exporting transcript..."
-                        if pane_id and size is not None:
-                            busy_text = compose_for_pane(
-                                home, session_label, pane_id, key, size=size,
-                                selected_key=selected_key, controls=show_controls,
-                                status_message=busy_msg, status_error=False,
-                                hit_map=hit_map,
-                            )
-                            _draw(busy_text, pane_id, size=size)
-                            last_drawn = (busy_text, size[0], size[1])
-                        ok, msg, _exported = run_transcript_action(
-                            act_name, ref=act_target, home=home
-                        )
-                        status_message = msg
-                        status_error = not ok
-                        status_until = time.monotonic() + 6.0
+                    status_message, status_error, status_until = actions.submit(act_name, act_target)
                 continue
-            if watcher.signal_woke:
-                last_drawn = None  # SIGWINCH: force immediate redraw at new size
+            if watcher.signal_woke or watcher.wakeup_ready or task_update is not None:
                 continue
             if fired:
                 if not coord_up:
@@ -1565,7 +1761,15 @@ def run_follow(home: Optional[Path] = None, key: Optional[str] = None) -> int:
     except KeyboardInterrupt:
         return 0
     finally:
+        actions.shutdown(timeout_s=0.05)
+        watcher.unwatch_wakeup()
         watcher.close()
+        for _fd in (task_r, task_w):
+            if _fd is not None:
+                try:
+                    os.close(_fd)
+                except OSError:
+                    pass
         restore()
 
 

@@ -1286,6 +1286,7 @@ class ProcessesController:
         hide_exited: bool = False,
         runner: Optional[Runner] = None,
         hermes_bin: Optional[str] = None,
+        task_runner: Optional[tui.BackgroundTaskRunner] = None,
     ) -> None:
         self.hermes_home = hermes_home
         self.tree = bool(tree)
@@ -1293,24 +1294,129 @@ class ProcessesController:
         self.hide_exited = bool(hide_exited)
         self.runner = runner
         self.hermes_bin = hermes_bin
+        self.task_runner = task_runner
         self.viewport = tui.ViewportState()
         self.selected_idx = 0
         self.snapshot: Dict[str, Any] = {"processes": [], "summary": compute_summary([])}
         self.pending_confirm: Optional[Tuple[str, Optional[str], str]] = None
         self.inspect_text = ""
         self.inspect_offset = 0
+        self.inspect_pending = False
         self.help_open = False
         self.filter_active = False
         self.filter_text = ""
         self.status_message = ""
         self.status_error = False
         self.quit_requested = False
+        self._manual_refresh_pending = False
 
     def refresh(self) -> None:
         self.snapshot = collect_processes(
             self.hermes_home, runner=self.runner, hermes_bin=self.hermes_bin
         )
         self._clamp_selection()
+
+    def request_refresh(self, *, manual: bool = False) -> bool:
+        if self.task_runner is None:
+            self.refresh()
+            if manual:
+                self.status_message = "Refreshed"
+                self.status_error = False
+            return True
+        if manual:
+            self.status_message = "Refreshing..."
+            self.status_error = False
+            self._manual_refresh_pending = True
+        gen = self.task_runner.submit(
+            "refresh",
+            lambda: collect_processes(
+                self.hermes_home, runner=self.runner, hermes_bin=self.hermes_bin
+            ),
+            kind="read",
+            dedupe=True,
+        )
+        return gen is not None
+
+    def has_pending_tasks(self) -> bool:
+        if self.task_runner is None:
+            return False
+        return self.task_runner.in_flight()
+
+    def apply_task_result(self, res: tui.TaskResult) -> bool:
+        if res.slot == "refresh":
+            was_manual = self._manual_refresh_pending
+            self._manual_refresh_pending = False
+            if res.ok:
+                self.snapshot = res.value
+                self._clamp_selection()
+                if was_manual:
+                    self.status_message = "Refreshed"
+                    self.status_error = False
+            else:
+                self.status_message = res.error or "Refresh failed"
+                self.status_error = True
+            return True
+
+        if res.slot == "inspect":
+            if not self.inspect_pending:
+                return False
+            self.inspect_pending = False
+            if res.ok:
+                ok, msg = res.value
+                if ok:
+                    self.inspect_text = msg
+                    self.inspect_offset = 0
+                    self.status_message = ""
+                    self.status_error = False
+                else:
+                    self.inspect_text = ""
+                    self.inspect_offset = 0
+                    self.status_message = msg
+                    self.status_error = True
+            else:
+                self.inspect_text = ""
+                self.inspect_offset = 0
+                self.status_message = res.error or "inspect failed"
+                self.status_error = True
+            return True
+
+        if res.slot == "reap-preview":
+            if res.ok:
+                ok, dry_msg = res.value
+                self.status_message = f"Dry-run: {dry_msg}"
+                self.status_error = not ok
+                if ok and self.pending_confirm is None:
+                    self.pending_confirm = (
+                        "reap",
+                        None,
+                        "Apply reap (`hermes reap --apply`)?",
+                    )
+            else:
+                self.status_message = res.error or "reap preview failed"
+                self.status_error = True
+            return True
+
+        if res.slot == "mutation":
+            if res.ok:
+                ok, msg = res.value
+                self.status_message = msg
+                self.status_error = not ok
+            else:
+                self.status_message = res.error or "Action failed"
+                self.status_error = True
+            self.request_refresh(manual=False)
+            return True
+
+        return False
+
+    def poll_tasks(self) -> bool:
+        if self.task_runner is None:
+            return False
+        changed = False
+        for res in self.task_runner.drain():
+            if self.apply_task_result(res):
+                changed = True
+        return changed
 
     def visible_processes(self) -> List[Dict[str, Any]]:
         return ordered_processes(
@@ -1351,6 +1457,10 @@ class ProcessesController:
             if key in ("esc", "q", "i", "enter"):
                 self.inspect_text = ""
                 self.inspect_offset = 0
+                if self.inspect_pending:
+                    self.inspect_pending = False
+                    if self.task_runner is not None:
+                        self.task_runner.cancel_slot("inspect")
             elif key in ("j", "down"):
                 self.inspect_offset = min(max(0, total_lines - 1), self.inspect_offset + 1)
             elif key in ("k", "up"):
@@ -1369,17 +1479,47 @@ class ProcessesController:
             action, target_id, _prompt = self.pending_confirm
             self.pending_confirm = None
             if key in ("y", "Y"):
-                ok, msg = run_hermes_action(
-                    action,
-                    target_id,
-                    apply=(action == "reap"),
-                    hermes_home=self.hermes_home,
-                    runner=self.runner,
-                    hermes_bin=self.hermes_bin,
-                )
-                self.status_message = msg
-                self.status_error = not ok
-                self.refresh()
+                if self.task_runner is not None:
+                    if self.task_runner.mutation_in_flight():
+                        self.status_message = "Action already in progress"
+                        self.status_error = False
+                    else:
+                        verb = {
+                            "stop": "Stopping",
+                            "restart": "Restarting",
+                            "reap": "Reaping",
+                        }.get(action, f"{action.capitalize()}ing")
+                        target = target_id or "orphans"
+                        self.status_message = f"{verb} {target}..."
+                        self.status_error = False
+                        gen = self.task_runner.submit(
+                            "mutation",
+                            lambda act=action, tid=target_id: run_hermes_action(
+                                act,
+                                tid,
+                                apply=(act == "reap"),
+                                hermes_home=self.hermes_home,
+                                runner=self.runner,
+                                hermes_bin=self.hermes_bin,
+                            ),
+                            kind="mutation",
+                            dedupe=True,
+                        )
+                        if gen is None:
+                            self.status_message = "Action already in progress"
+                            self.status_error = False
+                else:
+                    ok, msg = run_hermes_action(
+                        action,
+                        target_id,
+                        apply=(action == "reap"),
+                        hermes_home=self.hermes_home,
+                        runner=self.runner,
+                        hermes_bin=self.hermes_bin,
+                    )
+                    self.status_message = msg
+                    self.status_error = not ok
+                    self.refresh()
             else:
                 self.status_message = f"Cancelled {action}"
                 self.status_error = False
@@ -1457,14 +1597,36 @@ class ProcessesController:
         elif key == "?":
             self.help_open = True
         elif key == "r":
-            self.refresh()
-            self.status_message = "Refreshed"
-            self.status_error = False
+            if self.task_runner is not None:
+                self.request_refresh(manual=True)
+            else:
+                self.refresh()
+                self.status_message = "Refreshed"
+                self.status_error = False
         elif key in ("i", "enter"):
             proc = self.selected_process()
             if proc is None:
                 self.status_message = "No process selected"
                 self.status_error = True
+            elif self.task_runner is not None:
+                target_id = proc["id"]
+                self.inspect_text = f"Inspecting {target_id}..."
+                self.inspect_offset = 0
+                self.inspect_pending = True
+                self.status_message = ""
+                self.status_error = False
+                self.task_runner.submit(
+                    "inspect",
+                    lambda tid=target_id: run_hermes_action(
+                        "inspect",
+                        tid,
+                        hermes_home=self.hermes_home,
+                        runner=self.runner,
+                        hermes_bin=self.hermes_bin,
+                    ),
+                    kind="read",
+                    replace=True,
+                )
             else:
                 ok, msg = run_hermes_action(
                     "inspect",
@@ -1506,21 +1668,37 @@ class ProcessesController:
                     f"Restart {proc['id']} (pid={pid}) via `hermes restart`?",
                 )
         elif key == "x":
-            ok, dry_msg = run_hermes_action(
-                "reap",
-                apply=False,
-                hermes_home=self.hermes_home,
-                runner=self.runner,
-                hermes_bin=self.hermes_bin,
-            )
-            self.status_message = f"Dry-run: {dry_msg}"
-            self.status_error = not ok
-            if ok:
-                self.pending_confirm = (
-                    "reap",
-                    None,
-                    "Apply reap (`hermes reap --apply`)?",
+            if self.task_runner is not None:
+                self.status_message = "Checking reap candidates..."
+                self.status_error = False
+                self.task_runner.submit(
+                    "reap-preview",
+                    lambda: run_hermes_action(
+                        "reap",
+                        apply=False,
+                        hermes_home=self.hermes_home,
+                        runner=self.runner,
+                        hermes_bin=self.hermes_bin,
+                    ),
+                    kind="read",
+                    dedupe=True,
                 )
+            else:
+                ok, dry_msg = run_hermes_action(
+                    "reap",
+                    apply=False,
+                    hermes_home=self.hermes_home,
+                    runner=self.runner,
+                    hermes_bin=self.hermes_bin,
+                )
+                self.status_message = f"Dry-run: {dry_msg}"
+                self.status_error = not ok
+                if ok:
+                    self.pending_confirm = (
+                        "reap",
+                        None,
+                        "Apply reap (`hermes reap --apply`)?",
+                    )
         elif key == "q":
             self.quit_requested = True
 
@@ -1566,11 +1744,36 @@ def compute_poll_interval(
     - Visible: 2s
     - Hidden: 10s
     """
-    if ctrl.pending_confirm is not None:
+    if ctrl.pending_confirm is not None or ctrl.has_pending_tasks():
         return pending_s
     if not visible:
         return hidden_s
     return visible_s
+
+
+def _query_tmux_pane_meta(tmuxio_mod: Any, pane_id: str) -> Tuple[bool, bool]:
+    """Return ``(pane_alive, visible)`` via a single tmux display-message call."""
+    try:
+        rc, out = tmuxio_mod.run(
+            "display-message",
+            "-p",
+            "-t",
+            pane_id,
+            "#{window_active} #{session_attached}",
+        )
+    except Exception:
+        return True, True
+    if rc != 0:
+        return False, False
+    parts = (out or "").strip().split()
+    if len(parts) < 2:
+        return True, True
+    try:
+        win_active = parts[0] == "1"
+        sess_attached = int(parts[1]) >= 1
+        return True, (win_active and sess_attached)
+    except (ValueError, TypeError):
+        return True, True
 
 
 def run_processes_view(
@@ -1587,14 +1790,16 @@ def run_processes_view(
     from . import tmuxio
 
     pane_id = os.environ.get("TMUX_PANE", "")
+    term = tui.TerminalSession(mouse=True, hide_cursor=True, alt_screen=False)
+    task_runner = tui.BackgroundTaskRunner(max_workers=3, on_complete=term.notify)
     ctrl = ProcessesController(
         hermes_home,
         tree=tree,
         orphans_only=orphans_only,
         runner=runner,
         hermes_bin=hermes_bin,
+        task_runner=task_runner,
     )
-    ctrl.refresh()
 
     poller = tui.AdaptivePoller(
         pending_s=PENDING_POLL_S,
@@ -1617,31 +1822,53 @@ def run_processes_view(
             pass
 
     last_refresh = time.monotonic()
+    last_pane_check = 0.0
+    visible = True
+
+    def _drain_all() -> bool:
+        nonlocal visible
+        for res in task_runner.drain():
+            if res.slot == "pane-meta":
+                if res.ok and isinstance(res.value, tuple) and len(res.value) == 2:
+                    pane_alive, visible = res.value
+                    if not pane_alive:
+                        return False
+            else:
+                ctrl.apply_task_result(res)
+        return True
 
     try:
-        with tui.TerminalSession(mouse=True, hide_cursor=True, alt_screen=False) as term:
+        with term:
+            ctrl.request_refresh(manual=False)
             while not ctrl.quit_requested:
-                if pane_id and not tmuxio.pane_exists(pane_id):
+                if not _drain_all():
                     return 0
 
-                if pane_id:
-                    width, height = tmuxio.pane_size(pane_id)
-                else:
-                    width, height = term.terminal_size(default=(100, 30))
-
+                width, height = term.terminal_size(default=(100, 30))
                 frame = ctrl.render(width=width, height=height, colour=use_colour)
                 differ.render(frame, width, height, clear_screen=False)
 
-                visible = tui.is_tmux_pane_visible(pane_id or None)
-                if ctrl.pending_confirm is not None:
+                now = time.monotonic()
+                if pane_id and (now - last_pane_check >= 2.0):
+                    if (
+                        task_runner.submit(
+                            "pane-meta",
+                            lambda pid=pane_id: _query_tmux_pane_meta(tmuxio, pid),
+                            kind="read",
+                            dedupe=True,
+                        )
+                        is not None
+                    ):
+                        last_pane_check = now
+
+                if ctrl.pending_confirm is not None or ctrl.has_pending_tasks():
                     poller.mark_pending()
                 else:
                     poller.clear_pending()
 
                 cur_poll_s = poller.interval(visible=visible)
-                now = time.monotonic()
                 wait_s = max(0.05, cur_poll_s - (now - last_refresh))
-                raw_in, resized, eof = term.wait_input(wait_s)
+                raw_in, resized, eof, woken = term.wait_event(wait_s)
 
                 if raw_in:
                     poller.mark_activity()
@@ -1653,11 +1880,15 @@ def run_processes_view(
                             break
                 elif resized:
                     differ.invalidate()
-                else:
+                elif not woken:
                     for key in parser.flush():
                         ctrl.handle_key(key)
                         if ctrl.quit_requested:
                             break
+
+                if woken:
+                    if not _drain_all():
+                        return 0
 
                 if eof and not raw_in:
                     # Stdin closed; continue polling or exit if non-interactive
@@ -1665,8 +1896,11 @@ def run_processes_view(
 
                 if time.monotonic() - last_refresh >= cur_poll_s:
                     if ctrl.pending_confirm is None and not ctrl.inspect_text and not ctrl.help_open:
-                        ctrl.refresh()
+                        ctrl.request_refresh(manual=False)
                     last_refresh = time.monotonic()
+            task_runner.shutdown(timeout_s=0.05)
     except KeyboardInterrupt:
         return 0
+    finally:
+        task_runner.shutdown(timeout_s=0.05)
     return 0

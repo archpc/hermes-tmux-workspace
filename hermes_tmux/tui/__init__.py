@@ -28,7 +28,9 @@ from .components import (
 from .input import InputParser, KeyEvent
 from .runtime import (
     AdaptivePoller,
+    BackgroundTaskRunner,
     FrameDiffer,
+    TaskResult,
     TerminalSession,
     is_tmux_pane_visible,
 )
@@ -113,6 +115,8 @@ __all__ = [
     "InputParser",
     "FrameDiffer",
     "AdaptivePoller",
+    "TaskResult",
+    "BackgroundTaskRunner",
     "is_tmux_pane_visible",
     "TerminalSession",
 ]

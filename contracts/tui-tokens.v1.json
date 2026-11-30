@@ -105,5 +105,10 @@
     "visible_idle_s": 5.0,
     "idle_after_s": 15.0,
     "hidden_s": 10.0
+  },
+  "interaction": {
+    "ack_budget_ms": 50,
+    "max_concurrent_tasks": 2,
+    "allow_concurrent_mutations": false
   }
 }

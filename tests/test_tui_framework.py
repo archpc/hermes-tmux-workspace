@@ -8,6 +8,8 @@ import os
 import signal
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -91,6 +93,17 @@ class TestTokens(unittest.TestCase):
         self.assertEqual(data["schema_version"], "1.0.0")
         self.assertEqual(data["palette"]["green"], 114)
         self.assertIn("healthy", data["states"])
+
+        contract_file = Path(__file__).resolve().parents[1] / "contracts" / "tui-tokens.v1.json"
+        file_data = tokens.load_contract_tokens(contract_file)
+        self.assertEqual(
+            file_data["interaction"],
+            {
+                "ack_budget_ms": 50,
+                "max_concurrent_tasks": 2,
+                "allow_concurrent_mutations": False,
+            },
+        )
 
         self.assertEqual(tokens.glyphs(False).input_cursor, "\u258f")
         self.assertEqual(tokens.glyphs(True).input_cursor, "|")
@@ -429,6 +442,149 @@ class TestRuntime(unittest.TestCase):
         self.assertIn("\033[?1006l", out)
         self.assertIn("\033[?25h", out)
         self.assertIn("\033[?1049l", out)
+
+    def test_terminal_session_notify_wakes_without_resized(self) -> None:
+        fake_in = io.StringIO("")
+        fake_out = io.StringIO()
+        with runtime.TerminalSession(stdin=fake_in, stdout=fake_out) as sess:
+            if sess.wakeup_fd is not None:
+                timer = threading.Timer(0.02, sess.notify)
+                timer.start()
+                t0 = time.monotonic()
+                data, resized, eof, woken = sess.wait_event(2.0)
+                elapsed = time.monotonic() - t0
+                timer.join(timeout=0.5)
+                self.assertEqual(data, b"")
+                self.assertFalse(resized)
+                self.assertFalse(eof)
+                self.assertTrue(woken)
+                self.assertLess(elapsed, 0.5)
+        # notify() after restore is a safe no-op
+        sess.notify()
+
+    def test_background_task_runner_basic_and_error(self) -> None:
+        done = threading.Event()
+        runner = tui.BackgroundTaskRunner(max_workers=2, on_complete=done.set)
+        try:
+            gen = runner.submit("refresh", lambda: {"count": 3})
+            self.assertEqual(gen, 1)
+            self.assertTrue(done.wait(1.0))
+            results = runner.drain()
+            self.assertEqual(len(results), 1)
+            res = results[0]
+            self.assertIsInstance(res, tui.TaskResult)
+            self.assertEqual(res.slot, "refresh")
+            self.assertEqual(res.kind, "read")
+            self.assertTrue(res.ok)
+            self.assertEqual(res.value, {"count": 3})
+            self.assertEqual(res.error, "")
+            self.assertEqual(res.generation, 1)
+            self.assertGreaterEqual(res.elapsed_ms, 0.0)
+            self.assertFalse(runner.in_flight())
+
+            done.clear()
+
+            def _boom() -> None:
+                raise RuntimeError("backend down")
+
+            gen2 = runner.submit("refresh", _boom)
+            self.assertEqual(gen2, 2)
+            self.assertTrue(done.wait(1.0))
+            err_res = runner.drain()[0]
+            self.assertFalse(err_res.ok)
+            self.assertIsNone(err_res.value)
+            self.assertIn("backend down", err_res.error)
+        finally:
+            runner.shutdown()
+
+    def test_background_task_runner_dedupe_replace_and_cancel(self) -> None:
+        gate1 = threading.Event()
+        gate2 = threading.Event()
+        started1 = threading.Event()
+        done = threading.Event()
+        runner = runtime.BackgroundTaskRunner(max_workers=2, on_complete=done.set)
+        try:
+            g1 = runner.submit(
+                "detail",
+                lambda: (started1.set(), gate1.wait(1.0), "old")[2],
+            )
+            self.assertEqual(g1, 1)
+            self.assertTrue(started1.wait(1.0))
+            self.assertTrue(runner.in_flight("detail"))
+            # Dedupe rejects duplicate in-flight slot
+            self.assertIsNone(runner.submit("detail", lambda: "dup"))
+
+            # Replace bumps generation so old result is dropped on drain()
+            g2 = runner.submit(
+                "detail",
+                lambda: (gate2.wait(1.0), "new")[1],
+                replace=True,
+            )
+            self.assertEqual(g2, 2)
+            gate1.set()
+            gate2.set()
+            # Wait until both finish
+            deadline = time.monotonic() + 1.0
+            while runner.in_flight("detail") and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.02)
+            results = runner.drain()
+            self.assertEqual([r.value for r in results], ["new"])
+            self.assertEqual(results[0].generation, 2)
+
+            # Cancel discards in-flight result
+            gate3 = threading.Event()
+            started3 = threading.Event()
+            done.clear()
+            g3 = runner.submit(
+                "detail",
+                lambda: (started3.set(), gate3.wait(1.0), "cancelled")[2],
+            )
+            self.assertEqual(g3, 3)
+            self.assertTrue(started3.wait(1.0))
+            runner.cancel_slot("detail")
+            gate3.set()
+            self.assertTrue(done.wait(1.0))
+            self.assertEqual(runner.drain(), [])
+        finally:
+            gate1.set()
+            gate2.set()
+            runner.shutdown()
+
+    def test_background_task_runner_bounds_and_single_mutation(self) -> None:
+        gate = threading.Event()
+        mut_gate = threading.Event()
+        runner = runtime.BackgroundTaskRunner(max_workers=2)
+        try:
+            self.assertEqual(runner.submit("r1", lambda: gate.wait(1.0)), 1)
+            self.assertEqual(runner.submit("r2", lambda: gate.wait(1.0)), 1)
+            # 3rd read slot rejected because max_workers=2
+            self.assertIsNone(runner.submit("r3", lambda: "nope"))
+
+            # Mutation is allowed even with 2 reads in-flight when no mutation is active
+            m1 = runner.submit("mut1", lambda: mut_gate.wait(1.0), kind="mutation")
+            self.assertEqual(m1, 1)
+            self.assertTrue(runner.mutation_in_flight())
+            # 2nd concurrent mutation rejected
+            self.assertIsNone(runner.submit("mut2", lambda: "nope", kind="mutation"))
+        finally:
+            gate.set()
+            mut_gate.set()
+            runner.shutdown()
+
+    def test_background_task_runner_shutdown_does_not_block_on_hung_thread(self) -> None:
+        hung_release = threading.Event()
+        started = threading.Event()
+        runner = runtime.BackgroundTaskRunner(max_workers=2)
+        runner.submit("hung", lambda: (started.set(), hung_release.wait(5.0)))
+        self.assertTrue(started.wait(1.0))
+
+        t0 = time.monotonic()
+        runner.shutdown(timeout_s=0.05)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.3)
+        self.assertIsNone(runner.submit("after", lambda: 1))
+        hung_release.set()
 
 
 if __name__ == "__main__":

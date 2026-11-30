@@ -156,6 +156,15 @@ All external strings (log lines, worker goals, mail subjects, process command li
   - `visible_idle_s` (`5.0s`): Pane is visible, no activity for `>= 15.0s`.
   - `hidden_s` (`10.0s`): Pane/window is not currently focused or attached.
 
+### 8.1 Non-Blocking Interaction (Mandatory)
+Every interactive TUI **MUST** keep the UI event loop responsive under slow or hung backends:
+- **Ack Budget (`ack_budget_ms`: `50`)**: Keystrokes, selection moves, filter edits, and action triggers **MUST** produce visual feedback in `<50ms`. Zero synchronous blocking I/O (tmux, subprocesses, disk, network) on the UI loop.
+- **Bounded Background Slots (`max_concurrent_tasks`: `2`)**: Offload reads and mutations to bounded background worker slots with per-slot deduplication (`dedupe=True`) so held keys never queue unbounded work.
+- **Single In-Flight Mutation (`allow_concurrent_mutations`: `false`)**: Allow at most one active mutation at a time; reject concurrent mutations until the active one settles.
+- **Generation Cancellation & Timeouts**: Every background operation **MUST** have a bounded timeout and generation token; stale or cancelled results **MUST** be discarded on drain.
+- **Progress Feedback (`◐`)**: Show `◐` (`stale` / pending) in the title or minibuffer while background work is in flight, and wake the UI loop immediately on completion via `TerminalSession.notify()`.
+- **Clean Quit & Resize**: `q` and `SIGWINCH` **MUST** remain instantaneous; `shutdown()` **MUST** never block exit on hung daemon workers.
+
 ---
 
 ## 9. Accessibility, `NO_COLOR` & ASCII Floor

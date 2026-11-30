@@ -1,14 +1,17 @@
-"""TUI runtime primitives: frame diffing, adaptive polling, tmux visibility, terminal session."""
+"""TUI runtime primitives: frame diffing, adaptive polling, background tasks, terminal session."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
+import queue
 import select
 import shutil
 import signal
 import sys
+import threading
 import time
-from typing import Any, Callable, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 
 def is_tmux_pane_visible(
@@ -141,6 +144,159 @@ class FrameDiffer:
         self._last_frame = frame
         self._last_size = (width, height)
         return True
+
+
+@dataclass(frozen=True)
+class TaskResult:
+    """Result of a background task executed by ``BackgroundTaskRunner``."""
+
+    slot: str
+    kind: str
+    ok: bool
+    value: Any
+    error: str
+    generation: int
+    elapsed_ms: float
+
+
+class BackgroundTaskRunner:
+    """Bounded, generation-tracked background task runner for non-blocking TUI loops."""
+
+    def __init__(
+        self,
+        *,
+        max_workers: int = 2,
+        on_complete: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self._max_workers = max(1, int(max_workers))
+        self._on_complete = on_complete
+        self._lock = threading.Lock()
+        self._results: queue.Queue[TaskResult] = queue.Queue()
+        self._in_flight: Dict[str, Tuple[int, str]] = {}
+        self._latest_gen: Dict[str, int] = {}
+        self._threads: Dict[Tuple[str, int], threading.Thread] = {}
+        self._closed = False
+
+    def submit(
+        self,
+        slot: str,
+        fn: Callable[[], Any],
+        *,
+        kind: str = "read",
+        dedupe: bool = True,
+        replace: bool = False,
+    ) -> Optional[int]:
+        """Submit ``fn`` for ``slot``; returns generation int or None if rejected."""
+        if kind not in ("read", "mutation"):
+            raise ValueError(f"invalid task kind: {kind!r}")
+
+        with self._lock:
+            if self._closed:
+                return None
+            if kind == "mutation" and any(k == "mutation" for _, k in self._in_flight.values()):
+                return None
+            if slot in self._in_flight and dedupe and not replace:
+                return None
+            if (
+                len(self._in_flight) >= self._max_workers
+                and slot not in self._in_flight
+                and kind != "mutation"
+            ):
+                return None
+
+            gen = self._latest_gen.get(slot, 0) + 1
+            self._latest_gen[slot] = gen
+            self._in_flight[slot] = (gen, kind)
+            thread = threading.Thread(
+                target=self._run_task,
+                args=(slot, gen, kind, fn),
+                daemon=True,
+                name=f"tui-task-{slot}-{gen}",
+            )
+            self._threads[(slot, gen)] = thread
+
+        thread.start()
+        return gen
+
+    def _run_task(self, slot: str, gen: int, kind: str, fn: Callable[[], Any]) -> None:
+        t0 = time.monotonic()
+        ok = True
+        value: Any = None
+        error = ""
+        try:
+            value = fn()
+        except Exception as exc:
+            ok = False
+            error = str(exc)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+
+        with self._lock:
+            if self._in_flight.get(slot) == (gen, kind):
+                del self._in_flight[slot]
+            self._threads.pop((slot, gen), None)
+            closed = self._closed
+
+        self._results.put(
+            TaskResult(
+                slot=slot,
+                kind=kind,
+                ok=ok,
+                value=value,
+                error=error,
+                generation=gen,
+                elapsed_ms=elapsed_ms,
+            )
+        )
+        if not closed and self._on_complete is not None:
+            try:
+                self._on_complete()
+            except OSError:
+                pass
+
+    def drain(self) -> List[TaskResult]:
+        """Drain completed results, dropping stale or cancelled generations."""
+        raw: List[TaskResult] = []
+        while True:
+            try:
+                raw.append(self._results.get_nowait())
+            except queue.Empty:
+                break
+        if not raw:
+            return []
+        with self._lock:
+            return [r for r in raw if r.generation >= self._latest_gen.get(r.slot, 0)]
+
+    def cancel_slot(self, slot: str) -> None:
+        """Increment generation for ``slot`` so any in-flight result is discarded."""
+        with self._lock:
+            self._latest_gen[slot] = self._latest_gen.get(slot, 0) + 1
+
+    def in_flight(self, slot: Optional[str] = None) -> bool:
+        """Return True if ``slot`` (or any slot when None) has an active task."""
+        with self._lock:
+            if slot is None:
+                return bool(self._in_flight)
+            return slot in self._in_flight
+
+    def mutation_in_flight(self) -> bool:
+        """Return True if any ``mutation`` task is currently in-flight."""
+        with self._lock:
+            return any(kind == "mutation" for _, kind in self._in_flight.values())
+
+    def shutdown(self, timeout_s: float = 0.05) -> None:
+        """Close runner, cancel all slots, and briefly join non-hung threads."""
+        with self._lock:
+            self._closed = True
+            for slot in list(self._latest_gen.keys()):
+                self._latest_gen[slot] += 1
+            threads = list(self._threads.values())
+
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        for thread in threads:
+            remaining = max(0.0, deadline - time.monotonic())
+            if remaining <= 0.0:
+                break
+            thread.join(timeout=remaining)
 
 
 class TerminalSession:
@@ -280,34 +436,51 @@ class TerminalSession:
         for fd_attr in ("_sigwinch_read_fd", "_sigwinch_write_fd"):
             fd = getattr(self, fd_attr)
             if fd is not None:
+                setattr(self, fd_attr, None)
                 try:
                     os.close(fd)
                 except OSError:
                     pass
-                setattr(self, fd_attr, None)
 
-    def drain_wakeup(self) -> bool:
-        """Drain pending SIGWINCH bytes; returns True if a resize signal arrived."""
+    def notify(self) -> None:
+        """Write 1 non-blocking byte to the wakeup pipe to wake ``wait_input()``."""
+        fd = self._sigwinch_write_fd
+        if fd is None:
+            return
+        try:
+            os.write(fd, b"n")
+        except OSError:
+            pass
+
+    def _drain_pipe(self) -> Tuple[bool, bool]:
+        """Drain wakeup pipe; returns ``(resized, woken)``."""
         fd = self._sigwinch_read_fd
         if fd is None:
-            return False
-        saw = False
+            return False, False
+        buf = bytearray()
         while True:
             try:
                 chunk = os.read(fd, 64)
                 if not chunk:
                     break
-                saw = True
+                buf.extend(chunk)
             except BlockingIOError:
                 break
             except OSError:
                 break
-        return saw
+        if not buf:
+            return False, False
+        return (b"w" in buf), True
 
-    def wait_input(self, timeout_s: float) -> Tuple[bytes, bool, bool]:
-        """Wait up to ``timeout_s`` for stdin bytes or SIGWINCH.
+    def drain_wakeup(self) -> bool:
+        """Drain pending wakeup bytes; returns True if a SIGWINCH resize arrived."""
+        resized, _woken = self._drain_pipe()
+        return resized
 
-        Returns ``(stdin_bytes, resized, eof)``.
+    def wait_event(self, timeout_s: float) -> Tuple[bytes, bool, bool, bool]:
+        """Wait up to ``timeout_s`` for stdin bytes, SIGWINCH, or ``notify()``.
+
+        Returns ``(stdin_bytes, resized, eof, woken)``.
         """
         fds = []
         if self._stdin_fd is not None:
@@ -316,13 +489,17 @@ class TerminalSession:
             fds.append(self._sigwinch_read_fd)
         if not fds:
             time.sleep(max(0.0, float(timeout_s)))
-            return b"", False, False
+            return b"", False, False, False
         try:
             ready, _, _ = select.select(fds, [], [], max(0.0, float(timeout_s)))
         except (InterruptedError, OSError, ValueError):
-            return b"", self.drain_wakeup(), False
+            resized, woken = self._drain_pipe()
+            return b"", resized, False, woken
 
-        resized = self.drain_wakeup() if (self._sigwinch_read_fd in ready) else False
+        if self._sigwinch_read_fd in ready:
+            resized, woken = self._drain_pipe()
+        else:
+            resized, woken = False, False
         data = b""
         eof = False
         if self._stdin_fd is not None and self._stdin_fd in ready:
@@ -349,6 +526,14 @@ class TerminalSession:
                 if not more:
                     break
             data = b"".join(chunks)
+        return data, resized, eof, woken
+
+    def wait_input(self, timeout_s: float) -> Tuple[bytes, bool, bool]:
+        """Wait up to ``timeout_s`` for stdin bytes, SIGWINCH, or ``notify()``.
+
+        Returns ``(stdin_bytes, resized, eof)``.
+        """
+        data, resized, eof, _woken = self.wait_event(timeout_s)
         return data, resized, eof
 
     def terminal_size(self, default: Tuple[int, int] = (80, 24)) -> Tuple[int, int]:
