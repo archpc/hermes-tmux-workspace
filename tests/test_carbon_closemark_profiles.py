@@ -27,6 +27,11 @@ REPO = Path(__file__).resolve().parent.parent
 PY = sys.executable
 TMUX = shutil.which("tmux") or "tmux"
 
+def _tmux_version():
+    out = subprocess.run([TMUX, "-V"], capture_output=True, text=True).stdout
+    m = re.search(r"(\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
 
 def _wait_until(pred, timeout: float = 8.0, interval: float = 0.05) -> bool:
     end = time.monotonic() + timeout
@@ -146,6 +151,7 @@ class CloseMarkProfileRegressions(unittest.TestCase):
                 return line.strip()
         return ""
 
+    @unittest.skipIf(_tmux_version() < (3, 8), "tmux < 3.8 does not expose nested #[range=user|...] in window-status-current-format")
     def test_open_before_up_installs_binding_and_click_closes_tab(self) -> None:
         home = self.base / "home"
         self._make_deleg(home, "deleg_open1st0", "Open before up job")
@@ -175,6 +181,7 @@ class CloseMarkProfileRegressions(unittest.TestCase):
         finally:
             client.close()
 
+    @unittest.skipIf(_tmux_version() < (3, 8), "tmux < 3.8 does not expose nested #[range=user|...] in window-status-current-format")
     def test_multi_profile_same_server_click_and_down_isolation(self) -> None:
         homeA = self.base / "homeA"
         homeB = self.base / "homeB"

@@ -334,6 +334,7 @@ class ConcurrencyIsolationTest(unittest.TestCase):
                                     capture_output=True, text=True, timeout=15)
             self.assertIn(killed.returncode, (0, 1), killed.stderr)
             box.created = False  # the session died with its server
+            wait_for(lambda: subprocess.run([TMUX, "-L", SOCKET, "list-sessions"], capture_output=True).returncode != 0, timeout=5)
 
             fresh = _spawn(box.home, "_r")  # same HERMES_HOME, new server instance
             try:

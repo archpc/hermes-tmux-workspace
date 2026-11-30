@@ -40,6 +40,12 @@ _tmux = T._tmux
 wait_for = T.wait_for
 Sandbox = T.Sandbox
 
+def _tmux_version():
+    import re
+    out = subprocess.run([T.TMUX, "-V"], capture_output=True, text=True).stdout
+    m = re.search(r"(\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
 
 def tearDownModule() -> None:
     T.tearDownModule()
@@ -195,6 +201,7 @@ class CloseMarkTest(unittest.TestCase):
             box.cli("down")
             self.assertEqual(_binding(), before, "down did not restore the previous binding")
 
+    @unittest.skipIf(_tmux_version() < (3, 8), "tmux < 3.8 does not expose nested #[range=user|...] in window-status-current-format")
     def test_click_on_the_mark_closes_the_view_and_the_name_still_selects(self):
         with Sandbox() as box:
             _tmux("set-option", "-g", "mouse", "on")
