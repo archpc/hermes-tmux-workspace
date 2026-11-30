@@ -1006,6 +1006,43 @@ def _draw_frame(text: str, height: int) -> None:
         pass
 
 
+VISIBLE_POLL_S = 2.0
+PENDING_POLL_S = 0.5
+HIDDEN_POLL_S = 10.0
+
+
+def compute_poll_interval(
+    ctrl: "ProcessesController",
+    *,
+    visible: bool = True,
+    visible_s: float = VISIBLE_POLL_S,
+    pending_s: float = PENDING_POLL_S,
+    hidden_s: float = HIDDEN_POLL_S,
+) -> float:
+    """Adaptive polling interval:
+    - Pending lifecycle action (confirmation / mutation): 500ms
+    - Visible: 2s
+    - Hidden: 10s
+    """
+    if ctrl.pending_confirm is not None:
+        return pending_s
+    if not visible:
+        return hidden_s
+    return visible_s
+
+
+def _is_pane_visible(tmuxio_mod: Any, pane_id: str) -> bool:
+    if not pane_id:
+        return True
+    try:
+        res = tmuxio_mod._run(["display-message", "-p", "-t", pane_id, "#{window_active}"])
+        if res.returncode == 0:
+            return res.stdout.strip() == "1"
+    except Exception:
+        pass
+    return True
+
+
 def run_processes_view(
     hermes_home: Optional[Path] = None,
     *,
@@ -1013,7 +1050,7 @@ def run_processes_view(
     orphans_only: bool = False,
     runner: Optional[Runner] = None,
     hermes_bin: Optional[str] = None,
-    poll_s: float = 2.0,
+    poll_s: float = VISIBLE_POLL_S,
 ) -> int:
     """Interactive TUI loop for ``hx:processes``."""
     import signal
@@ -1081,7 +1118,12 @@ def run_processes_view(
                 last_drawn = sig
 
             now = time.monotonic()
-            wait_s = max(0.1, poll_s - (now - last_refresh))
+            visible = _is_pane_visible(tmuxio, pane_id)
+            cur_poll_s = compute_poll_interval(
+                ctrl, visible=visible, visible_s=poll_s,
+                pending_s=PENDING_POLL_S, hidden_s=HIDDEN_POLL_S,
+            )
+            wait_s = max(0.05, cur_poll_s - (now - last_refresh))
             watcher.wait(wait_s)
 
             if watcher.stdin_ready and stdin_fd is not None:
@@ -1091,11 +1133,13 @@ def run_processes_view(
                     stdin_fd = None
                 for key in parser.feed(raw_in):
                     ctrl.handle_key(key)
+                    if key == "r":
+                        last_refresh = time.monotonic()
                     if ctrl.quit_requested:
                         break
             elif watcher.signal_woke:
                 last_drawn = None
-            elif time.monotonic() - last_refresh >= poll_s:
+            elif time.monotonic() - last_refresh >= cur_poll_s:
                 if ctrl.pending_confirm is None and not ctrl.inspect_text:
                     ctrl.refresh()
                 last_refresh = time.monotonic()
