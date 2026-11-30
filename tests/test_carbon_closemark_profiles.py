@@ -27,6 +27,11 @@ REPO = Path(__file__).resolve().parent.parent
 PY = sys.executable
 TMUX = shutil.which("tmux") or "tmux"
 
+def _tmux_version():
+    out = subprocess.run([TMUX, "-V"], capture_output=True, text=True).stdout
+    m = re.search(r"(\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
 
 def _wait_until(pred, timeout: float = 8.0, interval: float = 0.05) -> bool:
     end = time.monotonic() + timeout
@@ -136,10 +141,21 @@ class CloseMarkProfileRegressions(unittest.TestCase):
         self.assertEqual(closemark.without_mark(closemark.with_mark(fmt_space, "@3")), fmt_space)
         self.assertEqual(closemark.without_mark(closemark.with_mark(fmt_plain, "@3")), fmt_plain)
 
+    def _mouse_status_binding(self) -> str:
+        from hermes_tmux import closemark
+        out = self._tmux("list-keys", "-T", "root", "MouseDown1Status")[1]
+        if out.strip():
+            return out
+        for line in self._tmux("list-keys", "-T", "root")[1].splitlines():
+            if closemark._BIND_RE.match(line.strip()):
+                return line.strip()
+        return ""
+
+    @unittest.skipIf(_tmux_version() < (3, 8), "tmux < 3.8 does not expose nested #[range=user|...] in window-status-current-format")
     def test_open_before_up_installs_binding_and_click_closes_tab(self) -> None:
         home = self.base / "home"
         self._make_deleg(home, "deleg_open1st0", "Open before up job")
-        _, pane0 = self._tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "s1", "-x", "160", "-y", "45", "exec /bin/zsh -f")
+        _, pane0 = self._tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "s1", "-x", "160", "-y", "45", "exec /bin/sh")
         self._tmux("set-option", "-g", "mouse", "on")
         info = self._tmux("display-message", "-p", "#{socket_path},#{pid},0")[1]
         env = dict(self.base_env, TMUX=info, TMUX_PANE=pane0, HERMES_HOME=str(home))
@@ -147,7 +163,7 @@ class CloseMarkProfileRegressions(unittest.TestCase):
         r = subprocess.run([PY, "-B", "-m", "hermes_tmux", "open", "open1st0#0"],
                            env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("hxc@*", self._tmux("list-keys", "-T", "root", "MouseDown1Status")[1])
+        self.assertIn("hxc@*", self._mouse_status_binding())
 
         wins = self._tmux("list-windows", "-t", "s1", "-F", "#{window_id}\t#{window_name}")[1].splitlines()
         wid = [w.split("\t")[0] for w in wins if "Open" in w][0]
@@ -165,19 +181,20 @@ class CloseMarkProfileRegressions(unittest.TestCase):
         finally:
             client.close()
 
+    @unittest.skipIf(_tmux_version() < (3, 8), "tmux < 3.8 does not expose nested #[range=user|...] in window-status-current-format")
     def test_multi_profile_same_server_click_and_down_isolation(self) -> None:
         homeA = self.base / "homeA"
         homeB = self.base / "homeB"
         self._make_deleg(homeA, "deleg_profa001", "Alpha profile task")
         self._make_deleg(homeB, "deleg_profb001", "Beta profile task")
 
-        _, paneA = self._tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "sessA", "-x", "160", "-y", "45", "exec /bin/zsh -f")
+        _, paneA = self._tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "sessA", "-x", "160", "-y", "45", "exec /bin/sh")
         self._tmux("set-option", "-g", "mouse", "on")
-        orig_bind = self._tmux("list-keys", "-T", "root", "MouseDown1Status")[1]
+        orig_bind = self._mouse_status_binding()
         info = self._tmux("display-message", "-p", "#{socket_path},#{pid},0")[1]
         envA = dict(self.base_env, TMUX=info, TMUX_PANE=paneA, HERMES_HOME=str(homeA))
 
-        _, paneB = self._tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "sessB", "-x", "160", "-y", "45", "exec /bin/zsh -f")
+        _, paneB = self._tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "sessB", "-x", "160", "-y", "45", "exec /bin/sh")
         envB = dict(self.base_env, TMUX=info, TMUX_PANE=paneB, HERMES_HOME=str(homeB))
 
         self.assertEqual(subprocess.run([PY, "-B", "-m", "hermes_tmux", "up"], env=envA, capture_output=True).returncode, 0)
@@ -187,7 +204,7 @@ class CloseMarkProfileRegressions(unittest.TestCase):
 
         # Tear down Profile A FIRST: server binding MUST stay installed for Profile B!
         self.assertEqual(subprocess.run([PY, "-B", "-m", "hermes_tmux", "down"], env=envA, capture_output=True).returncode, 0)
-        self.assertIn("hxc@*", self._tmux("list-keys", "-T", "root", "MouseDown1Status")[1])
+        self.assertIn("hxc@*", self._mouse_status_binding())
 
         # Now click the close mark on Profile B's worker tab!
         winsB = self._tmux("list-windows", "-t", "sessB", "-F", "#{window_id}\t#{window_name}")[1].splitlines()
@@ -213,7 +230,7 @@ class CloseMarkProfileRegressions(unittest.TestCase):
 
         # Tear down Profile B (the LAST workspace on the server): original binding restored!
         self.assertEqual(subprocess.run([PY, "-B", "-m", "hermes_tmux", "down"], env=envB, capture_output=True).returncode, 0)
-        self.assertEqual(self._tmux("list-keys", "-T", "root", "MouseDown1Status")[1], orig_bind)
+        self.assertEqual(self._mouse_status_binding(), orig_bind)
 
 
 if __name__ == "__main__":

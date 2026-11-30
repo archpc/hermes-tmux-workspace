@@ -202,7 +202,7 @@ class Sandbox:
         rc, out = _tmux("new-session", "-d", "-P", "-F", "#{pane_id}",
                         "-s", self.name,
                         "-x", str(self.columns), "-y", str(self.rows),
-                        "-c", str(REPO), "exec /bin/zsh -f")
+                        "-c", str(REPO), "exec /bin/sh")
         if rc != 0:
             raise unittest.SkipTest("cannot create tmux session: %s" % out)
         self.created = True
@@ -232,7 +232,7 @@ class Sandbox:
         """
         self.marker_seq += 1
         marker = self.home / ("rc_%d" % self.marker_seq)
-        line = "%s; print -r -- $? > %s" % (command, marker)
+        line = "%s; printf %s $? > %s" % (command, "'%s\\n'", marker)
         _tmux("send-keys", "-t", self.pane_id, "-l", line)
         _tmux("send-keys", "-t", self.pane_id, "Enter")
         if not wait_for(lambda: marker.exists(), timeout=timeout):
@@ -723,7 +723,7 @@ class IntegrationTest(unittest.TestCase):
             # The user's own window, with a pane they split themselves.
             user_win = _tmux("new-window", "-d", "-P", "-F", "#{window_id}",
                              "-t", box.name, "-n", "notes",
-                             "-c", str(REPO), "exec /bin/zsh -f")[1].strip()
+                             "-c", str(REPO), "exec /bin/sh")[1].strip()
             self.assertTrue(_window_exists(user_win))
             split = _tmux("split-window", "-d", "-P", "-F", "#{pane_id}",
                           "-t", user_win, "-c", str(REPO), "exec sleep 600")[1].strip()
@@ -1074,7 +1074,7 @@ class IntegrationTest(unittest.TestCase):
             # Keep the server alive with a second session: killing the only
             # session kills the server, and a server death proves nothing about
             # session liveness (tmux then takes the run-shell child with it).
-            _tmux("new-session", "-d", "-s", box.name + "_keep", "exec /bin/zsh -f")
+            _tmux("new-session", "-d", "-s", box.name + "_keep", "exec /bin/sh")
             _tmux("kill-session", "-t", box.name)
             box.created = False
             self.assertEqual(_tmux("list-sessions")[0], 0,
@@ -1116,7 +1116,7 @@ class IntegrationTest(unittest.TestCase):
 
     def test_down_closes_only_our_windows_and_keeps_user_work(self):
         with Sandbox() as box:
-            _tmux("new-window", "-d", "-t", box.name, "-n", "userwork", "exec /bin/zsh -f")
+            _tmux("new-window", "-d", "-t", box.name, "-n", "userwork", "exec /bin/sh")
             box.add_delegation("deleg_aaa00013", [{"goal": "teardown"}])
             self.up(box)
             self.wait_tabs(box, 1)
@@ -1136,7 +1136,7 @@ class IntegrationTest(unittest.TestCase):
         """A user window called 'agents' must not be taken over."""
         with Sandbox() as box:
             _tmux("new-window", "-d", "-t", box.name, "-n", AGENTS,
-                  "exec /bin/zsh -f")
+                  "exec /bin/sh")
             foreign = box.window(AGENTS)
             self.assertIsNotNone(foreign)
             box.add_delegation("deleg_aaa00100", [{"goal": "name clash"}])
@@ -1244,7 +1244,7 @@ class IntegrationTest(unittest.TestCase):
 
     def test_foreign_pane_is_never_killed(self):
         with Sandbox() as box:
-            _tmux("new-window", "-d", "-t", box.name, "-n", "userwork", "exec /bin/zsh -f")
+            _tmux("new-window", "-d", "-t", box.name, "-n", "userwork", "exec /bin/sh")
             user_win = box.window("userwork")
             pane = box.panes_of(user_win["id"])[0]["id"]
             code = ("import sys; from hermes_tmux import tmuxio; "
@@ -1398,7 +1398,7 @@ class IntegrationTest(unittest.TestCase):
         with Sandbox() as first:
             second_name = first.name + "_b"
             rc, _out = _tmux("new-session", "-d", "-s", second_name,
-                             "-c", str(REPO), "exec /bin/zsh -f")
+                             "-c", str(REPO), "exec /bin/sh")
             self.assertEqual(rc, 0)
             try:
                 second = Sandbox()

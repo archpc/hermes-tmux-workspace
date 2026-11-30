@@ -94,9 +94,15 @@ def parse_target(arg: str) -> Optional[str]:
 def current_binding() -> Tuple[str, str]:
     """(whole list-keys line, command part) of the root ``MouseDown1Status`` binding."""
     rc, out = tmuxio.run("list-keys", "-T", "root", KEY)
-    line = out.splitlines()[0].strip() if rc == 0 and out.strip() else ""
-    match = _BIND_RE.match(line)
-    return (line, match.group(1)) if match else ("", "")
+    # Some tmux builds return success with no output for the key-specific form.
+    if rc != 0 or not out.strip():
+        rc, out = tmuxio.run("list-keys", "-T", "root")
+    if rc == 0:
+        for raw in out.splitlines():
+            line = raw.strip()
+            if match := _BIND_RE.match(line):
+                return line, match.group(1)
+    return "", ""
 
 
 def installed() -> bool:

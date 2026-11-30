@@ -23,6 +23,7 @@ Harness: the one in ``tests/test_tabs.py`` (private server, private HERMES_HOME)
 from __future__ import annotations
 
 import os
+import sys
 import subprocess
 import time
 import unittest
@@ -51,11 +52,13 @@ def _overviews(box, session=None) -> list:
 
 
 def _coordinators(box) -> list:
-    out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+    out = subprocess.run(["ps", "-axww", "-o", "pid=", "-o", "command="], capture_output=True, text=True).stdout
+    tab_dir = box.tab_dir()
+    key = tab_dir.name if tab_dir is not None else ""
     pids = []
     for line in out.splitlines():
         pid, _, command = line.strip().partition(" ")
-        if "-m hermes_tmux watch --key" in command and str(box.home) in _environ_of(pid) and not command.lstrip().startswith("sh -c"):
+        if "-m hermes_tmux watch --key" in command and not command.lstrip().startswith("sh -c") and (str(box.home) in _environ_of(pid) or (sys.platform.startswith("freebsd") and key and f"--key {key}" in command)):
             pids.append(int(pid))
     return pids
 
@@ -233,7 +236,7 @@ class GroupedSessionTest(unittest.TestCase):
             self.assertEqual(len(_state_dirs(box)), 1, _state_dirs(box))
             self.assertEqual(len(_overviews(box)), 1, "overview windows: %r\n%s" % (_overviews(box), "\n".join(outs)))
             self.assertEqual(len(_coordinators(box)), 1, "coordinators: %r" % _coordinators(box))
-            rc, out = _tmux("list-keys", "-T", "root", "MouseDown1Status")
+            rc, out = _tmux("list-keys", "-T", "root")
             self.assertEqual(out.count("hxc@*"), 1, "the click binding was wrapped more than once: %r" % out)
             self.assertEqual(box.cli("down"), 0)
 
@@ -258,7 +261,7 @@ class GroupedSessionTest(unittest.TestCase):
             pid = self._up(box)
             key, anchor = box.key(), _session_id(box.name)
             other = box.name + "_other"
-            rc, pane = _tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", other, "exec /bin/zsh -f")
+            rc, pane = _tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", other, "exec /bin/sh")
             self.assertEqual(rc, 0, pane)
             self.addCleanup(_tmux, "kill-session", "-t", other)
             _tmux("link-window", "-d", "-s", _overviews(box)[0], "-t", other + ":")

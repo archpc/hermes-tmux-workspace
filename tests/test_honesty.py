@@ -184,6 +184,35 @@ class WatcherIdentityTest(unittest.TestCase):
             os.environ.pop("HERMES_HOME", None)
             tmp.cleanup()
 
+    @unittest.skipUnless(sys.platform.startswith("freebsd"), "native FreeBSD lock ABI")
+    def test_freebsd_uses_lock_owner_not_openers_or_argv(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HERMES_HOME": home}):
+            key = "guardkey"
+            path = watch.lock_path(key)
+            path.parent.mkdir(parents=True)
+            path.touch()
+            script = ("import fcntl, sys, time; f = open(sys.argv[1], 'a+'); "
+                      "fcntl.lockf(f, fcntl.LOCK_EX) if sys.argv[2] == 'lock' else None; "
+                      "print('ready', flush=True); time.sleep(20)")
+            children = []
+            try:
+                for lock in ("open", "lock"):
+                    child = subprocess.Popen([sys.executable, "-c", script, str(path), lock,
+                                              "-m", "hermes_tmux", "watch", "--key", key],
+                                             stdout=subprocess.PIPE, text=True)
+                    children.append(child)
+                    self.assertEqual(child.stdout.readline().strip(), "ready")
+                opener, holder = children
+                self.assertEqual(cli._lock_holder(key), holder.pid)
+                self.assertFalse(cli._pid_is_watcher(opener.pid, key))
+                self.assertTrue(cli._pid_is_watcher(holder.pid, key))
+            finally:
+                for child in children:
+                    child.terminate()
+                    child.communicate(timeout=5)
+
     def test_key_must_match_exactly(self):
         proc = subprocess.Popen(
             [sys.executable, "-c", "import time; time.sleep(30)",

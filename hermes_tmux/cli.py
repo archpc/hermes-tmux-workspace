@@ -80,18 +80,22 @@ def _lock_holder(key: str) -> Optional[int]:
     path = watch.lock_path(key)
     if not path.exists():
         return None
-    lsof_bin = shutil.which("lsof") or ("/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else "lsof")
-    try:
-        proc = subprocess.run([lsof_bin, "-t", str(path)], capture_output=True,
-                              text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    for line in (proc.stdout or "").splitlines():
-        line = line.strip()
-        if line.isdigit():
-            return int(line)
+    if sys.platform.startswith("freebsd"):
+        return watch.freebsd_lock_holder(path)
+    lsof_bin = shutil.which("lsof") or ("/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else None)
+    if lsof_bin:
+        try:
+            proc = subprocess.run([lsof_bin, "-t", str(path)], capture_output=True,
+                                  text=True, timeout=5)
+            if proc.returncode == 0:
+                for line in (proc.stdout or "").splitlines():
+                    line = line.strip()
+                    if line.isdigit():
+                        return int(line)
+            return None
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     return None
 
 
@@ -131,13 +135,10 @@ def _pid_is_watcher(pid: int, key: str = "") -> bool:
         return False
     if key:
         holder = _lock_holder(key)
-        if holder is not None and holder != pid:
-            return False
-        if holder is None:
-            # No lock held at all: whatever this pid is, it is not coordinating.
+        if holder != pid:
             return False
     try:
-        proc = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
+        proc = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)],
                               capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return False
@@ -621,7 +622,7 @@ def ensure_aux_window(
     ``running``, or ``existing``.
     """
     name = "hx:" + role
-    shell = os.environ.get("SHELL") or "/bin/zsh"
+    shell = os.environ.get("SHELL") or ("/bin/zsh" if os.path.exists("/bin/zsh") else "/bin/sh")
     layout = watch.read_layout(key, home)
     recorded = ((layout.get("aux") or {}).get(role)) or ""
     wid: Optional[str] = None

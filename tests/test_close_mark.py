@@ -40,6 +40,12 @@ _tmux = T._tmux
 wait_for = T.wait_for
 Sandbox = T.Sandbox
 
+def _tmux_version():
+    import re
+    out = subprocess.run([T.TMUX, "-V"], capture_output=True, text=True).stdout
+    m = re.search(r"(\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
 
 def tearDownModule() -> None:
     T.tearDownModule()
@@ -79,7 +85,14 @@ class FormatTest(unittest.TestCase):
 
 
 def _binding() -> str:
-    return _tmux("list-keys", "-T", "root", closemark.KEY)[1].strip()
+    out = _tmux("list-keys", "-T", "root", closemark.KEY)[1].strip()
+    if out:
+        return out
+    all_keys = _tmux("list-keys", "-T", "root")[1]
+    for line in all_keys.splitlines():
+        if closemark._BIND_RE.match(line.strip()):
+            return line.strip()
+    return ""
 
 
 def _own(window_id: str, option: str) -> str:
@@ -188,6 +201,7 @@ class CloseMarkTest(unittest.TestCase):
             box.cli("down")
             self.assertEqual(_binding(), before, "down did not restore the previous binding")
 
+    @unittest.skipIf(_tmux_version() < (3, 8), "tmux < 3.8 does not expose nested #[range=user|...] in window-status-current-format")
     def test_click_on_the_mark_closes_the_view_and_the_name_still_selects(self):
         with Sandbox() as box:
             _tmux("set-option", "-g", "mouse", "on")
@@ -266,7 +280,7 @@ class CloseMarkTest(unittest.TestCase):
         with Sandbox() as box:
             wkey, tab = self._one_tab(box, "deleg_mark0004", "split me")
             rc, mine = _tmux("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", tab["window"],
-                             "exec /bin/zsh -f")
+                             "exec /bin/sh")
             self.assertEqual(rc, 0, mine)
             self.assertEqual(box.cli("close", tab["window"]), 0)
             self.assertTrue(T._pane_exists(mine.strip()), "the reader's pane was closed")

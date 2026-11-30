@@ -1323,8 +1323,15 @@ def run_transcript_action(
         return False, "Transcript unavailable: %s" % (err or "not found"), None
 
     if act == "copy":
+        copy_cmd = None
+        for argv in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "-ib"]):
+            if shutil.which(argv[0]):
+                copy_cmd = argv
+                break
+        if copy_cmd is None:
+            return False, "Copy unavailable: no clipboard utility (pbcopy/wl-copy/xclip/xsel)", None
         try:
-            proc = _run_cmd(["pbcopy"], input_text=md, runner=runner)
+            proc = _run_cmd(copy_cmd, input_text=md, runner=runner)
         except (OSError, subprocess.SubprocessError) as exc:
             return False, "Copy failed: %s" % exc, None
         if proc.returncode != 0:
@@ -1337,6 +1344,15 @@ def run_transcript_action(
         return False, write_err or "Export failed", None
 
     if act == "finder":
+        if sys.platform != "darwin":
+            if (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and shutil.which("xdg-open"):
+                try:
+                    proc = _run_cmd(["xdg-open", str(exported.parent)], runner=runner)
+                    if proc.returncode == 0:
+                        return True, "Opened directory: %s" % exported.parent, exported
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            return False, "Finder reveal unavailable on %s (exported: %s)" % (sys.platform, exported), exported
         try:
             proc = _run_cmd(["open", "-R", str(exported)], runner=runner)
         except (OSError, subprocess.SubprocessError) as exc:
@@ -1346,16 +1362,22 @@ def run_transcript_action(
             return False, "Finder reveal failed: %s" % detail, exported
         return True, "Revealed in Finder: %s" % exported.name, exported
 
-    # act == "open": CotEditor first, then default editor fallback.
-    try:
-        proc = _run_cmd(["open", "-a", "CotEditor", str(exported)], runner=runner)
-        if proc.returncode == 0:
-            return True, "Opened in CotEditor: %s" % exported.name, exported
-    except (OSError, subprocess.SubprocessError):
-        pass
+    # act == "open": CotEditor/open on macOS, xdg-open on GUI POSIX.
+    if sys.platform == "darwin":
+        try:
+            proc = _run_cmd(["open", "-a", "CotEditor", str(exported)], runner=runner)
+            if proc.returncode == 0:
+                return True, "Opened in CotEditor: %s" % exported.name, exported
+        except (OSError, subprocess.SubprocessError):
+            pass
+        candidates = (["open", str(exported)], ["open", "-t", str(exported)])
+    elif (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and shutil.which("xdg-open"):
+        candidates = (["xdg-open", str(exported)],)
+    else:
+        return False, "Open unavailable in headless session (exported: %s)" % exported, exported
 
     last_detail = ""
-    for fallback_argv in (["open", str(exported)], ["open", "-t", str(exported)]):
+    for fallback_argv in candidates:
         try:
             proc = _run_cmd(fallback_argv, runner=runner)
             if proc.returncode == 0:

@@ -17,7 +17,7 @@ from hermes_tmux import transcript
 from hermes_tmux.transcript import Formatter, run_tail
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-SCRATCH = "/Users/sein/.hermes/cache/scratch/hxlab"
+SCRATCH = os.path.join(tempfile.gettempdir(), "hxlab")
 
 HEADER_LINES = [
     "=== Hermes subagent live transcript ===",
