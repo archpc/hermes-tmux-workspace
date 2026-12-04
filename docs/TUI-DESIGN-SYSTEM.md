@@ -159,6 +159,7 @@ All external strings (log lines, worker goals, mail subjects, process command li
 ### 8.1 Non-Blocking Interaction (Mandatory)
 Every interactive TUI **MUST** keep the UI event loop responsive under slow or hung backends:
 - **Ack Budget (`ack_budget_ms`: `50`)**: Keystrokes, selection moves, filter edits, and action triggers **MUST** produce visual feedback in `<50ms`. Zero synchronous blocking I/O (tmux, subprocesses, disk, network) on the UI loop.
+- **Acknowledgement vs Completion Latency**: Acknowledgement latency is the time from keypress to immediate visual feedback (`◐` / status flash, strictly `<50ms` p99); completion latency is the bounded duration of the asynchronous backend operation (BlastDoor parse, JMAP sync, Ask Hermes, `VACUUM INTO` backup, TestBench run, process reap). UI responsiveness is gated on acknowledgement latency, never completion latency.
 - **Bounded Background Slots (`max_concurrent_tasks`: `2`)**: Offload reads and mutations to bounded background worker slots with per-slot deduplication (`dedupe=True`) so held keys never queue unbounded work.
 - **Single In-Flight Mutation (`allow_concurrent_mutations`: `false`)**: Allow at most one active mutation at a time; reject concurrent mutations until the active one settles.
 - **Generation Cancellation & Timeouts**: Every background operation **MUST** have a bounded timeout and generation token; stale or cancelled results **MUST** be discarded on drain.

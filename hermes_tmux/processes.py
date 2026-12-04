@@ -1257,7 +1257,7 @@ class ProcessInputParser:
     """Case-preserving incremental parser wrapping ``hermes_tmux.tui.InputParser``."""
 
     def __init__(self) -> None:
-        self._parser = tui.InputParser(mouse=True, esc_timeout_s=0.05)
+        self._parser = tui.InputParser(mouse=True, esc_timeout_s=0.015)
 
     def feed(self, data: bytes) -> List[str]:
         out: List[str] = []
@@ -1868,6 +1868,8 @@ def run_processes_view(
 
                 cur_poll_s = poller.interval(visible=visible)
                 wait_s = max(0.05, cur_poll_s - (now - last_refresh))
+                if parser._parser._buf == "\x1b":
+                    wait_s = min(wait_s, 0.018)
                 raw_in, resized, eof, woken = term.wait_event(wait_s)
 
                 if raw_in:
