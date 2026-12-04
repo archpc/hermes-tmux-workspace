@@ -21,7 +21,6 @@ TAB_LABEL_WIDTH = 28
 
 _ARTICLES = {"the", "a", "an", "please"}
 _CLAUSE_BREAKS = (". ", " \u2014 ", " -- ", " - ", ": ", "\n")
-_DATE_SUFFIX = re.compile(r"-\d{4,8}$")
 _WS = re.compile(r"\s+")
 _CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
@@ -164,12 +163,18 @@ def tab_label(goal: Any, siblings: Iterable[Any] = (), width: int = TAB_LABEL_WI
 
 
 def model_short(model: Optional[str]) -> str:
-    """Provider prefix and release-date suffix removed: what a reader calls it."""
+    """Provider prefix removed: the provider's own model id, otherwise verbatim.
+
+    A trailing suffix is part of the model's identity, not decoration:
+    ``-1017`` is a different Nous SKU (different host and price) from
+    ``deepseek-v4.1-flash``, and ``-20250929`` is the only thing telling two
+    snapshots apart. Stripping either would print two different routes under one
+    name, so only the transport prefix is dropped.
+    """
     text = clean(model)
     if not text:
         return "?"
-    text = text.rsplit("/", 1)[-1] or text
-    return _DATE_SUFFIX.sub("", text) or text
+    return text.rsplit("/", 1)[-1] or text
 
 
 def duration(seconds: Optional[float]) -> str:

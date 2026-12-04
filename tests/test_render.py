@@ -330,7 +330,7 @@ class TestSections(unittest.TestCase):
         self.assertIn("RUNNING", out)
         self.assertIn("Implement the renderer and unit tests", out)
         self.assertIn("42s", out)
-        self.assertIn("deepseek-v4.1-flash", out)
+        self.assertIn("deepseek-v4.1-flash-1017", out)
         self.assertIn("3 tools", out)
         self.assertNotIn("NEEDS ATTENTION", out)
         self.assertNotIn("RECENT", out)

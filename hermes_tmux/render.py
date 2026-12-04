@@ -457,30 +457,44 @@ def _running_rows(pen: _Pen, worker: Any, now: datetime,
     tools = getattr(worker, "tool_count", 0) or 0
     activity = _activity_at(worker)
     quiet_s = (now - activity).total_seconds() if activity is not None else None
+    phase = _clean(getattr(worker, "phase", None)).lower()
+    call = _clean(getattr(worker, "last_call", None)) or _clean(getattr(worker, "last_tool", None))
+    last_tool = _clean(getattr(worker, "last_tool", None))
+    show_key = pen.width >= 72 or (selected and pen.width >= 54)
+    key = _key_label(worker) if show_key else ""
+    note = _review_note(worker)
+    note_seg = (sep + note) if (note and wide) else ""
+
+    def _room(parts: List[str]) -> int:
+        lead = detail_lead + _meta(parts, ascii_mode)
+        return max(
+            0,
+            pen.width
+            - labels.cell_width(lead)
+            - labels.cell_width(sep)
+            - (labels.cell_width(key) + 2 if key else 0)
+            - labels.cell_width(note_seg),
+        )
+
     # Secondary facts leave in order of how little they are missed: the id,
     # the tool count, then the model. Elapsed time and the current activity stay.
-    parts = [] if narrow else [labels.model_short(getattr(worker, "model", None))]
+    model_text = "" if narrow else labels.model_short(getattr(worker, "model", None))
+    parts = [model_text] if model_text else []
     parts.append(labels.duration(_elapsed(worker, now)))
     if kind != "stall" and quiet_s is not None and quiet_s >= 15:
         parts.append("last %s" % _humanise(quiet_s))
     if wide and tools:
         parts.append("%d tool%s" % (tools, "" if tools == 1 else "s"))
     left: List[Tuple[str, Tuple[str, ...]]] = [(detail_lead + _meta(parts, ascii_mode), (_fg(PALETTE.dim),))]
-    show_key = pen.width >= 72 or (selected and pen.width >= 54)
-    key = _key_label(worker) if show_key else ""
-    note = _review_note(worker)
-    note_seg = (sep + note) if (note and wide) else ""
-    room = max(
-        0,
-        pen.width
-        - labels.cell_width(left[0][0])
-        - labels.cell_width(sep)
-        - (labels.cell_width(key) + 2 if key else 0)
-        - labels.cell_width(note_seg),
-    )
-    phase = _clean(getattr(worker, "phase", None)).lower()
-    call = _clean(getattr(worker, "last_call", None)) or _clean(getattr(worker, "last_tool", None))
-    last_tool = _clean(getattr(worker, "last_tool", None))
+    room = _room(parts)
+    # A failure stays legible at every width the row is shown, so the model
+    # yields before the marker's own words are shortened.
+    if _error_pending(worker) and model_text:
+        needed = labels.cell_width("last call failed: " + (call or "?"))
+        if room < needed:
+            parts = parts[1:]
+            left = [(detail_lead + _meta(parts, ascii_mode), (_fg(PALETTE.dim),))]
+            room = _room(parts)
     if kind == "stall":
         quiet = _humanise(quiet_s) if (quiet_s is not None and quiet_s >= 0) else "?"
         left.append((sep + "no output for %s" % quiet, (_fg(PALETTE.amber),)))

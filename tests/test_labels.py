@@ -144,11 +144,19 @@ class TestTabLabel(unittest.TestCase):
 class TestModelShort(unittest.TestCase):
     def test_provider_prefix_is_removed(self):
         self.assertEqual(labels.model_short("deepseek/deepseek-v4.1-flash-1017"),
-                         "deepseek-v4.1-flash")
+                         "deepseek-v4.1-flash-1017")
 
-    def test_release_date_suffix_is_removed(self):
-        self.assertEqual(labels.model_short("claude-sonnet-4-5-20250929"), "claude-sonnet-4-5")
+    def test_snapshot_suffix_is_preserved(self):
+        # A trailing date/snapshot tag identifies the SKU; it is never dropped.
+        self.assertEqual(labels.model_short("claude-sonnet-4-5-20250929"),
+                         "claude-sonnet-4-5-20250929")
         self.assertEqual(labels.model_short("z-ai/glm-5.3-flash"), "glm-5.3-flash")
+        self.assertEqual(labels.model_short("deepseek/deepseek-v4-pro-0813"),
+                         "deepseek-v4-pro-0813")
+
+    def test_distinct_snapshots_stay_distinct(self):
+        self.assertNotEqual(labels.model_short("deepseek/deepseek-v4.1-flash-1017"),
+                            labels.model_short("deepseek/deepseek-v4.1-flash"))
 
     def test_model_without_prefix_or_date_is_kept(self):
         self.assertEqual(labels.model_short("glm-5"), "glm-5")
