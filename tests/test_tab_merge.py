@@ -75,6 +75,13 @@ class FakeTmux:
     def pane_exists(self, pane_id):
         return pane_id in self.windows.values()
 
+    def run(self, *args, timeout=5.0):
+        """``reconcile_tabs`` reads the whole pane table in one spawn."""
+        if args and args[0] == "list-panes" and "-a" in args:
+            return 0, "".join("%s\t%s\n" % (pane, window)
+                              for window, pane in self.windows.items())
+        return 1, ""
+
     def owns_pane(self, pane_id):
         return pane_id in self.windows.values()
 

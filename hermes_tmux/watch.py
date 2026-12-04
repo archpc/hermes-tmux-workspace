@@ -719,15 +719,54 @@ def _fitted_name(ascii_mode: bool = False) -> str:
     return out
 
 
-def _tab_format(option: str, ascii_mode: bool = False, worker: bool = True) -> str:
+class TabFormatCache:
+    """Session-global ``window-status-format`` values, read once per pass.
+
+    ``window-status-format`` and ``window-status-current-format`` live on the
+    SESSION, so they are the same string for every tab in one pass. Reading
+    them per tab cost 14 ``show-options -gwv`` spawns per reconcile pass on a
+    7-tab workspace for two values that only change on ``prefix r``. One cache
+    per pass keeps that at two spawns and keeps the value consistent across the
+    pass, which is what a single snapshot of the tab bar should be.
+
+    Invalidation is explicit: a cache is only ever used for the pass that made
+    it (``reconcile_tabs`` builds one), so a reloaded config is picked up by the
+    next pass with no timer, generation counter, or cross-pass staleness.
+    """
+
+    def __init__(self, ascii_mode: bool = False) -> None:
+        self.ascii_mode = bool(ascii_mode)
+        self._raw: Dict[str, str] = {}
+        self.spawns = 0
+
+    @property
+    def reads(self) -> int:
+        return len(self._raw)
+
+    def raw(self, option: str) -> str:
+        if option not in self._raw:
+            rc, out = tmuxio.run("show-options", "-gwv", option)
+            self.spawns += 1
+            self._raw[option] = out.rstrip("\n") if rc == 0 else ""
+        return self._raw[option]
+
+    def format(self, option: str, worker: bool = True) -> str:
+        return _tab_format(option, self.ascii_mode, worker=worker, cache=self)
+
+
+def _tab_format(option: str, ascii_mode: bool = False, worker: bool = True,
+                cache: Optional["TabFormatCache"] = None) -> str:
     """The user's own tab format with our state glyph placed before the name.
 
     Derived from the global option instead of replaced, so our tabs follow the
     user's theme (index, flags, current-window highlight). A format with no
     ``#W`` is left alone: there is no name to decorate.
     """
-    rc, out = tmuxio.run("show-options", "-gwv", option)
-    fmt = out.rstrip("\n") if rc == 0 else ""
+    if cache is not None:
+        fmt = cache.raw(option)
+    else:
+        rc, out = tmuxio.run("show-options", "-gwv", option)
+        fmt = out.rstrip("\n") if rc == 0 else ""
     if "#W" not in fmt or "@hx_glyph" in fmt:
         return ""
     # The overview is one short name, so it only yields on a very narrow line.
@@ -737,13 +776,15 @@ def _tab_format(option: str, ascii_mode: bool = False, worker: bool = True) -> s
 
 def decorate_window(window_id: str, header: bool = True,
                     ascii_mode: bool = False,
-                    home: Optional[Path] = None) -> None:
+                    home: Optional[Path] = None,
+                    formats: Optional[TabFormatCache] = None) -> None:
     """Window-scoped presentation for a window we created (never global)."""
     from . import closemark
     from .state import hermes_home
     tmuxio.window_option(window_id, "@hx_home", str(hermes_home(home)))
+    cache = formats if formats is not None else TabFormatCache(ascii_mode)
     for option in ("window-status-format", "window-status-current-format"):
-        fmt = _tab_format(option, ascii_mode, worker=header)
+        fmt = cache.format(option, worker=header)
         # Worker tabs only, and only the tab in view: one quiet mark, and a
         # click aimed at another tab's name can never close it instead.
         if fmt and header and option == "window-status-current-format" and closemark.enabled():
@@ -801,6 +842,53 @@ def _settled_at(worker, now: Optional[float] = None) -> Optional[float]:
     return min(ts, now_ts)
 
 
+class TabSnapshot:
+    """One ``list-panes -a`` read of the whole server, reused for a pass.
+
+    The tab bar needs three facts per tab: does this pane still exist, which
+    window is it in now, and does that window still exist. Asking tmux once per
+    tab per fact cost 15 ``display-message`` spawns a pass. ``list-panes -a``
+    answers all three for every tab in one spawn, and answers them from ONE
+    consistent view of the pane table instead of seven slightly different ones.
+
+    A snapshot is only trusted for a "yes". tmux failing mid-pass, or a pane
+    table that does not mention a pane, is not on its own evidence that live
+    work is gone: callers confirm a "no" against the pane itself. That keeps the
+    original robustness rule (one failed tmux call can never retire a tab).
+    """
+
+    FMT = "#{pane_id}\t#{window_id}"
+
+    def __init__(self, rows: Iterable[Tuple[str, str]]) -> None:
+        self.panes: Dict[str, str] = {}
+        self.windows: Dict[str, set] = {}
+        for pane_id, window_id in rows:
+            self.panes[pane_id] = window_id
+            self.windows.setdefault(window_id, set()).add(pane_id)
+
+    @classmethod
+    def read(cls) -> Optional["TabSnapshot"]:
+        """Snapshot the server, or None when tmux did not answer."""
+        rc, out = tmuxio.run("list-panes", "-a", "-F", cls.FMT)
+        if rc != 0:
+            return None
+        rows = []
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[0] and parts[1]:
+                rows.append((parts[0], parts[1]))
+        return cls(rows)
+
+    def has_pane(self, pane_id: str) -> bool:
+        return bool(pane_id) and pane_id in self.panes
+
+    def window_of(self, pane_id: str) -> Optional[str]:
+        return self.panes.get(pane_id)
+
+    def has_window(self, window_id: str) -> bool:
+        return bool(window_id) and window_id in self.windows
+
+
 def reconcile_tabs(key: str, workers: Sequence, home: Optional[Path] = None,
                    now: Optional[float] = None) -> Dict:
     """Give live work a tab each, and let finished work leave.
@@ -844,22 +932,47 @@ def reconcile_tabs(key: str, workers: Sequence, home: Optional[Path] = None,
     #    A pane the reader moved into another window (join-pane) is theirs to
     #    place: the tab is forgotten, the pane is left running, and nothing is
     #    ever written to the window it now lives in.
+    #
+    #    Existence, current window, and window existence come from ONE
+    #    `list-panes -a` read of the server instead of a display-message
+    #    cascade per tab. Ownership still needs the target's own option
+    #    (`show-options -p`), so it is read once per tab and memoised: a pane
+    #    shared by two tabs, or a window shared by several, costs one call.
+    snapshot = TabSnapshot.read()
+    owned_panes: Dict[str, bool] = {}
+    owned_windows: Dict[str, bool] = {}
+
+    def _pane_ours(pane_id: str) -> bool:
+        if pane_id not in owned_panes:
+            owned_panes[pane_id] = _twice(tmuxio.owns_pane, pane_id)
+        return owned_panes[pane_id]
+
+    def _window_ours(window_id: str) -> bool:
+        if window_id not in owned_windows:
+            owned_windows[window_id] = _twice(tmuxio.owns_window, window_id)
+        return owned_windows[window_id]
+
     unknown = set()
     for wkey in list(tabs):
         pane_id = tabs[wkey].get("pane") or ""
         window_id = tabs[wkey].get("window") or ""
         # A "no" forgets a tab for good, so it is asked twice: one failed tmux
-        # call must not hide live work.
-        if not (_twice(tmuxio.pane_exists, pane_id) and _twice(tmuxio.owns_pane, pane_id)):
+        # call must not hide live work. The snapshot can only shorten the "yes"
+        # path; a pane it does not mention is confirmed against the pane.
+        if snapshot is not None and snapshot.has_pane(pane_id):
+            exists = True
+        else:
+            exists = _twice(tmuxio.pane_exists, pane_id)
+        if not exists or not _pane_ours(pane_id):
             tabs.pop(wkey)
             dismissed[wkey] = now
             continue
-        live = tmuxio.format_of(pane_id, "#{window_id}")
+        live = snapshot.window_of(pane_id) if snapshot is not None else ""
         if not live:
             # tmux did not answer. That is not evidence the pane moved: leave
             # the tab exactly as it is for this pass and touch nothing.
             unknown.add(wkey)
-        elif live != window_id or not _twice(tmuxio.owns_window, window_id):
+        elif live != window_id or not _window_ours(window_id):
             tabs.pop(wkey)
             dismissed[wkey] = now
 
@@ -924,6 +1037,7 @@ def reconcile_tabs(key: str, workers: Sequence, home: Optional[Path] = None,
             _retire(wkey)
 
     # 5. Open tabs for new work, oldest first.
+    format_cache: Optional[TabFormatCache] = None
     for worker in worker_order(workers):
         wkey = str(getattr(worker, "key", ""))
         log_path = _log_path(worker)
@@ -958,7 +1072,12 @@ def reconcile_tabs(key: str, workers: Sequence, home: Optional[Path] = None,
         panes = tmuxio.wait_for_panes(window_id)
         if not panes:
             continue
-        decorate_window(window_id, ascii_mode=ascii_mode, home=home)
+        if format_cache is None:
+            # Session-global tab formats: read once and reused for every window
+            # this pass decorates, instead of twice per window.
+            format_cache = TabFormatCache(ascii_mode)
+        decorate_window(window_id, ascii_mode=ascii_mode, home=home,
+                        formats=format_cache)
         tabs[wkey] = {"window": window_id, "pane": panes[0]["pane_id"], "opened": now}
         if settled is not None:
             tabs[wkey]["settled"] = now
@@ -1315,10 +1434,21 @@ def run_watch(home: Optional[Path] = None, key: Optional[str] = None) -> int:
                         continue
                     reload_state = True
                 else:
-                    # Nothing changed on disk. Re-read on the slow cadence only, so
-                    # the display-only "no output" label can still advance.
-                    reload_state = not (pending or running) or \
-                        time.monotonic() - last_reload_mono >= _SESSION_CHECK_S
+                    # Nothing changed on disk.
+                    # On a pure idle timer wake (no running workers and no tabs
+                    # lingering for retirement), verify tmux server/session
+                    # liveness and stay parked inside the wait loop without
+                    # running reconcile_tabs or render_and_publish.
+                    if not pending and not running:
+                        last_liveness_mono = time.monotonic()
+                        live_pid = tmuxio.server_pid()
+                        if owner_pid and live_pid and live_pid != owner_pid:
+                            return 0
+                        sid = layout.get("session_id") or ""
+                        if not sid or not tmuxio.session_alive(sid):
+                            return 0
+                        continue
+                    reload_state = time.monotonic() - last_reload_mono >= _SESSION_CHECK_S
                 last_liveness_mono = time.monotonic()
                 live_pid = tmuxio.server_pid()
                 if owner_pid and live_pid and live_pid != owner_pid:
@@ -1415,6 +1545,62 @@ def _hit_control(hit_map: Dict, col: int, row: int) -> Optional[str]:
 _FOLLOW_TMUX_PROBE_INTERVAL_S = 2.0
 
 
+def _stdout_size() -> Optional[Tuple[int, int]]:
+    """The pane's own tty size, read in-process; None when stdout is not a tty."""
+    try:
+        size = os.get_terminal_size(sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        return None
+    if size.columns <= 0 or size.lines <= 0:
+        return None
+    return (int(size.columns), int(size.lines))
+
+
+class _PathSetCache:
+    """The follow pane's watch set, re-derived only when it can change.
+
+    ``collect_paths`` walks the live root (120 delegation dirs: 24.7 ms
+    measured) and is only needed when the SET of paths changes — a delegation
+    appearing or leaving, or the coordinator's DB watch toggling. A transcript
+    append deep inside an existing dir does not change the set, and neither does
+    a timer wake. The live root's ``(dev, ino, mtime_ns)`` is the invalidation
+    key: adding or removing a subdirectory writes the root, writing a file
+    inside one does not.
+
+    Invalidation rules, all local to this object: ``stale()`` compares the root
+    signature; ``invalidate()`` is the coordinator-reload escape hatch; a first
+    pass has nothing cached and is therefore always stale.
+    """
+
+    def __init__(self) -> None:
+        self.dirs: List[Path] = []
+        self.files: List[Path] = []
+        self._key: Optional[Tuple[int, int, int, bool]] = None
+        self.valid = False
+
+    @staticmethod
+    def _root_key(home: Optional[Path], include_db: bool) -> Optional[Tuple[int, int, int, bool]]:
+        from .state import live_root
+        try:
+            st = os.stat(live_root(home))
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, bool(include_db))
+
+    def stale(self, home: Optional[Path] = None, *, include_db: bool = True) -> bool:
+        return (not self.valid) or self._key != self._root_key(home, include_db)
+
+    def remember(self, home: Optional[Path], *, include_db: bool,
+                 dirs: Sequence[Path], files: Sequence[Path]) -> None:
+        self.dirs = list(dirs)
+        self.files = list(files)
+        self._key = self._root_key(home, include_db)
+        self.valid = True
+
+    def invalidate(self) -> None:
+        self.valid = False
+
+
 def _drain_fd(fd: Optional[int]) -> bool:
     if fd is None:
         return False
@@ -1433,7 +1619,18 @@ def _drain_fd(fd: Optional[int]) -> bool:
 
 
 class _PaneProbeCache:
-    """Throttles synchronous tmux pane_exists / pane_size subprocess probes."""
+    """Throttles tmux pane probes and keeps the pane size out of the tmux path.
+
+    * **size** is the pane's own tty: ``os.get_terminal_size(sys.stdout.fileno())``
+      read in-process, invalidated by ``SIGWINCH``. That replaced a
+      ``tmux display-message`` every 2.0 s. tmux is asked only when stdout is not
+      a tty (redirected output, a test harness), which keeps the old accuracy
+      where the tty is not ours to read.
+    * **liveness and visibility** are answered by ONE ``display-message`` per
+      probe interval: ``#{pane_id} #{window_active} #{session_attached}``. Asking
+      for both together means the detached-pane gate costs no extra spawn on top
+      of the liveness probe that was already there.
+    """
 
     def __init__(self, pane_id: str, probe_interval_s: float = _FOLLOW_TMUX_PROBE_INTERVAL_S) -> None:
         self.pane_id = pane_id
@@ -1442,6 +1639,8 @@ class _PaneProbeCache:
         self.last_size_at: Optional[float] = None
         self.size: Optional[Tuple[int, int]] = None
         self.size_dirty: bool = True
+        self.visible: bool = True
+        self.spawns: int = 0
 
     def invalidate_size(self) -> None:
         self.size_dirty = True
@@ -1459,24 +1658,121 @@ class _PaneProbeCache:
             return bool(fn(self.pane_id))
         return True
 
+    def probe(
+        self,
+        now: float,
+        meta_fn: Optional[Callable[[str], Tuple[bool, bool]]] = None,
+    ) -> Tuple[bool, bool]:
+        """``(pane_alive, visible)``, at most one tmux call per probe interval.
+
+        Both default to True on any doubt: a transient tmux failure must never
+        make a live pane stop drawing (fail-open, same rule as
+        ``tui.is_tmux_pane_visible``).
+        """
+        if not self.pane_id:
+            return True, True
+        if self.last_exists_at is None or (now - self.last_exists_at) >= self.probe_interval_s:
+            self.last_exists_at = now
+            fn = _probe_pane_meta if meta_fn is None else meta_fn
+            self.spawns += 1
+            alive, visible = bool(True), bool(True)
+            try:
+                alive, visible = fn(self.pane_id)
+            except Exception:
+                alive, visible = True, True
+            self.visible = bool(visible)
+            return bool(alive), self.visible
+        return True, self.visible
+
     def get_size(
         self,
         now: float,
         size_fn: Optional[Callable[[str], Tuple[int, int]]] = None,
     ) -> Optional[Tuple[int, int]]:
+        """The pane size. No timer: the tty answers whenever it is invalidated."""
         if not self.pane_id:
             return None
-        if (
-            self.size is None
-            or self.size_dirty
-            or self.last_size_at is None
-            or (now - self.last_size_at) >= self.probe_interval_s
+        if size_fn is None:
+            # The pane's stdout IS the tty, so its size is the pane size. A
+            # SIGWINCH sets size_dirty; nothing here needs a 2 s poll.
+            if not self.size_dirty and self.size is not None:
+                return self.size
+            size = _stdout_size()
+            if size is not None:
+                self.size = size
+                self.size_dirty = False
+                self.last_size_at = now
+                return self.size
+            # Not a tty (redirected, or a harness): tmux is the authority, on
+            # the old throttle so a pipe cannot stampede it.
+            if (
+                self.size is not None
+                and not self.size_dirty
+                and self.last_size_at is not None
+                and (now - self.last_size_at) < self.probe_interval_s
+            ):
+                return self.size
+        elif (
+            self.size is not None
+            and not self.size_dirty
+            and self.last_size_at is not None
+            and (now - self.last_size_at) < self.probe_interval_s
         ):
-            fn = tmuxio.pane_size if size_fn is None else size_fn
-            self.size = fn(self.pane_id)
-            self.last_size_at = now
-            self.size_dirty = False
+            return self.size
+        fn = tmuxio.pane_size if size_fn is None else size_fn
+        self.size = fn(self.pane_id)
+        self.last_size_at = now
+        self.size_dirty = False
         return self.size
+
+
+def _follow_timeout(has_live: bool, visible: bool,
+                    status_until: float = 0.0, interactive: bool = True,
+                    now: Optional[float] = None) -> float:
+    """How long ``run_follow`` may block before it must look again.
+
+    Rules, one per input:
+    * work running -> the fast cadence, idle -> the slow one;
+    * an unseen pane with no input channel -> the slow cadence regardless of
+      work: there is no reader and nothing to type, and SIGWINCH/reattach
+      redraws at once. A pane that still has an interactive stdin keeps the
+      normal cadence, because a keystroke can arrive on a detached session
+      (tmux ``send-keys``, a script) and must be answered promptly;
+    * a status line with an expiry -> never sleep past it.
+    """
+    timeout = _FOLLOW_RUNNING_WAKE_S if has_live else _FOLLOW_WAKE_S
+    if not visible and not interactive:
+        timeout = max(timeout, _FOLLOW_WAKE_S)
+    if status_until > 0.0:
+        current = time.monotonic() if now is None else float(now)
+        timeout = min(timeout, max(0.1, status_until - current))
+    return timeout
+
+
+def _probe_pane_meta(pane_id: str) -> Tuple[bool, bool]:
+    """``(pane_alive, visible)`` in one tmux call.
+
+    Liveness keeps ``pane_exists`` semantics exactly: tmux 3.8 exits 0 for a
+    missing target and prints nothing, so the RESOLVED id is the authority and
+    no answer means "not this pane" (a follower must not outlive its pane).
+    Visibility is fail-open: a one-off tmux hiccup must never make a live pane
+    stop drawing.
+    """
+    rc, out = tmuxio.run(
+        "display-message", "-p", "-t", pane_id,
+        "#{pane_id} #{window_active} #{session_attached}",
+    )
+    if rc != 0 or not out.strip():
+        return False, True
+    parts = out.strip().split()
+    if len(parts) < 3:
+        return parts[0] == pane_id, True
+    alive = parts[0] == pane_id
+    try:
+        visible = parts[1] == "1" and int(parts[2]) >= 1
+    except ValueError:
+        visible = True
+    return alive, visible
 
 
 class FollowActionController:
@@ -1630,6 +1926,7 @@ def run_follow(home: Optional[Path] = None, key: Optional[str] = None) -> int:
 
     actions = FollowActionController(on_complete=_notify_task, home=home, key=key)
     probe_cache = _PaneProbeCache(pane_id)
+    paths = _PathSetCache()
 
     def _stop(*_args):
         raise KeyboardInterrupt
@@ -1648,60 +1945,93 @@ def run_follow(home: Optional[Path] = None, key: Optional[str] = None) -> int:
     hit_map: Dict = {}
     last_drawn: Optional[Tuple[str, int, int]] = None
     last_pass_mono = 0.0
+    dirty = True                      # first pass always draws
+    last_visible = True
+    composed_size: Optional[Tuple[int, int]] = None
     try:
         while True:
             now_mono = time.monotonic()
-            if not probe_cache.check_exists(now_mono):
+            alive, visible = probe_cache.probe(now_mono)
+            if not alive:
                 return 0
+            if visible and not last_visible:
+                self_redraw = True    # reattached: draw again at once
+            else:
+                self_redraw = False
+            last_visible = visible
             if status_message and status_until > 0.0 and now_mono >= status_until:
                 status_message = ""
                 status_error = False
                 status_until = 0.0
+                dirty = True              # the status line just changed
             last_pass_mono = now_mono
             size = probe_cache.get_size(now_mono)
-            show_controls = bool(pane_id)
-            text = compose_for_pane(
-                home, session_label, pane_id, key, size=size,
-                selected_key=selected_key, controls=show_controls,
-                status_message=status_message, status_error=status_error,
-                hit_map=hit_map,
-            )
-            order = hit_map.get("worker_order") or []
-            if show_controls and order and (selected_key not in order):
-                selected_key = order[0]
+            if size != composed_size:
+                dirty = True              # resized (or first pass): re-fit
+                composed_size = size
+            # Paint only when an input actually changed. A timer wake never
+            # sets `dirty`, so an idle pane composes nothing at all; that is
+            # where the 74.7 ms-per-wake cost went. Surface changes (vnode
+            # events, keys, task results, SIGWINCH) always paint, because a
+            # reader can be looking at the pane through tmux itself
+            # (`capture-pane`, a reattach, an attached client of a grouped
+            # session) even when this session reports no attached client.
+            if dirty:
+                dirty = False
+                show_controls = bool(pane_id)
                 text = compose_for_pane(
                     home, session_label, pane_id, key, size=size,
                     selected_key=selected_key, controls=show_controls,
                     status_message=status_message, status_error=status_error,
                     hit_map=hit_map,
                 )
-            elif show_controls and not order:
-                selected_key = None
-            if pane_id and size is not None:
-                frame_sig = (text, size[0], size[1])
-                if frame_sig != last_drawn:
-                    _draw(text, pane_id, size=size)
-                    last_drawn = frame_sig
+                order = hit_map.get("worker_order") or []
+                if show_controls and order and (selected_key not in order):
+                    selected_key = order[0]
+                    text = compose_for_pane(
+                        home, session_label, pane_id, key, size=size,
+                        selected_key=selected_key, controls=show_controls,
+                        status_message=status_message, status_error=status_error,
+                        hit_map=hit_map,
+                    )
+                elif show_controls and not order:
+                    selected_key = None
+                if pane_id and size is not None:
+                    frame_sig = (text, size[0], size[1])
+                    if frame_sig != last_drawn:
+                        _draw(text, pane_id, size=size)
+                        last_drawn = frame_sig
             # While the coordinator holds watch.lock, it already watches
             # state.db-wal and rewrites render.txt whenever DB state changes;
             # skipping direct DB watch in follow avoids waking on every parent
             # chat write. If the coordinator dies, follow watches state.db itself.
             coord_up = coordinator_alive(key, home)
-            dirs, files = collect_paths(home, include_db=not coord_up)
-            watcher.sync([target.parent] + dirs, [target] + files)
-            timeout = _FOLLOW_RUNNING_WAKE_S if hit_map.get("has_live") else _FOLLOW_WAKE_S
-            if status_message and status_until > 0.0:
-                timeout = min(timeout, max(0.1, status_until - time.monotonic()))
+            include_db = not coord_up
+            if paths.stale(home, include_db=include_db):
+                # A delegation appeared/left, or the DB watch toggled: this is
+                # the only case that needs the 120-dir walk.
+                dirs, files = collect_paths(home, include_db=include_db)
+                paths.remember(home, include_db=include_db, dirs=dirs, files=files)
+            watcher.sync([target.parent] + paths.dirs, [target] + paths.files)
+            timeout = _follow_timeout(bool(hit_map.get("has_live")), visible,
+                                      status_until, interactive=stdin_fd is not None)
             fired = watcher.wait(timeout)
+            # Anything the wait returned IS the change signal: the render is
+            # derived from the files the kqueue covers, so a wake with no event
+            # and no input cannot produce a different frame.
+            dirty = bool(fired) or watcher.signal_woke or self_redraw
             if watcher.signal_woke:
                 last_drawn = None  # SIGWINCH: force immediate redraw at new size
                 probe_cache.invalidate_size()
+                dirty = True
             if watcher.wakeup_ready:
                 _drain_fd(task_r)
             task_update = actions.drain_results()
             if task_update is not None:
                 status_message, status_error, status_until = task_update
+                dirty = True
             if watcher.stdin_ready and stdin_fd is not None:
+                dirty = True          # a key moved the selection or the status line
                 raw_in, eof = read_stdin_nonblocking(stdin_fd)
                 if eof:
                     watcher.unwatch_stdin()

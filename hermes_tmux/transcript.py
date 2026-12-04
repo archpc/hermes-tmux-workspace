@@ -178,6 +178,17 @@ class Formatter:
         held, self._held = self._held, None
         return self._render(held)
 
+    @property
+    def has_pending(self) -> bool:
+        """True while a ``think`` preview line is buffered and would flush.
+
+        The follow loop's only reason to keep a sub-minute timer is this state:
+        a writer that stops mid-preview leaves a line that must be released.
+        With nothing buffered there is nothing to release, so the loop can block
+        on file events alone.
+        """
+        return self._held is not None
+
     # -- rendering ----------------------------------------------------------
 
     def _fit(self, text: str, room: int) -> str:
@@ -609,6 +620,25 @@ def _notify_pane(pane_id: str, message: str) -> None:
         pass
 
 
+def _tail_wait_s(has_pending: bool, pane_id: str, last_pane_check: float,
+                 now: Optional[float] = None) -> float:
+    """How long ``run_tail`` may block before its next look.
+
+    The 1 s timer exists for exactly one thing: releasing a ``think`` preview
+    line whose writer went quiet mid-line. With nothing held there is nothing to
+    release, and the loop can block on kqueue file/dir events until the periodic
+    pane-existence check is due — which is why an idle pane costs no timer wake
+    at all. A held line keeps the prompt 1 s flush.
+    """
+    if has_pending:
+        return _POLL_S
+    if not pane_id:
+        return _PANE_CHECK_S
+    current = time.time() if now is None else float(now)
+    until_check = _PANE_CHECK_S - (current - last_pane_check)
+    return max(0.05, min(_PANE_CHECK_S, until_check))
+
+
 def run_tail(path: str, follow: bool = True) -> int:
     """Print the transcript at ``path`` readably and keep following it."""
     import signal
@@ -724,8 +754,13 @@ def run_tail(path: str, follow: bool = True) -> int:
                 return 0
             p_obj = Path(path)
             watcher.sync([p_obj.parent] if p_obj.parent.is_dir() else [], [p_obj])
+            # Wake only for a line this pane is holding back. A partial `think`
+            # preview must be released promptly, so it keeps the 1 s timer; with
+            # nothing buffered the timer has no purpose at all and the wait
+            # blocks on kqueue file/dir events until the pane check is due.
+            timeout = _tail_wait_s(fmt.has_pending, pane_id, last_pane_check)
             # Nothing new within one wait: a held line was not a preview.
-            fired = watcher.wait(_POLL_S)
+            fired = watcher.wait(timeout)
             if watcher.stdin_ready and stdin_fd is not None:
                 raw_in, eof = read_stdin_nonblocking(stdin_fd)
                 if eof:

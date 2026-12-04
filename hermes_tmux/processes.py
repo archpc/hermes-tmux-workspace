@@ -505,13 +505,211 @@ def _collect_fallback(hh: Path, reason: str = "") -> Dict[str, Any]:
     }
 
 
+#: How stale an on-disk ledger may be and still answer a ROUTINE poll. The
+#: ledgers are written by the processes they describe; one untouched for longer
+#: than this is no longer evidence of anything, and the authoritative
+#: ``hermes ps --json`` path is used instead.
+LOCAL_LEDGER_MAX_AGE_S = 900.0
+
+
+def _pid_alive(pid: Optional[int]) -> Optional[bool]:
+    """Kernel liveness for ``pid``: True/False, None when it cannot be judged.
+
+    ``os.kill(pid, 0)`` performs the permission and existence checks without
+    delivering a signal — signal 0 is the portable Darwin/FreeBSD way to ask
+    "does this pid exist". ``PermissionError`` means it exists and belongs to
+    someone else.
+    """
+    if pid is None:
+        return None
+    try:
+        value = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    try:
+        os.kill(value, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return None
+    return True
+
+
+def _parse_ps_etime(raw: str) -> Optional[float]:
+    """Parse POSIX ``ps -o etime=`` (``[[DD-]HH:]MM:SS``) into seconds."""
+    text = raw.strip()
+    if not text:
+        return None
+    days = 0
+    if "-" in text:
+        d_part, text = text.split("-", 1)
+        try:
+            days = int(d_part)
+        except ValueError:
+            return None
+    parts = text.split(":")
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return None
+    if len(nums) == 2:
+        hours, mins, secs = 0, nums[0], nums[1]
+    elif len(nums) == 3:
+        hours, mins, secs = nums
+    else:
+        return None
+    return float(days * 86400 + hours * 3600 + mins * 60 + secs)
+
+
+def _probe_pids_ps(pids: List[int]) -> Optional[Dict[int, Dict[str, Optional[float]]]]:
+    """Batch-probe liveness, RSS, CPU%%, and uptime via one portable ``ps`` call.
+
+    Returns ``{pid: {"rss_bytes", "cpu_percent", "uptime_s"}}`` for every live
+    PID in ``pids``, or ``None`` if ``ps`` cannot be executed (caller falls back
+    to ``_pid_alive``). Costs ~4 ms wall vs ~790 ms for ``hermes ps --json``.
+    """
+    unique = sorted({int(p) for p in pids if isinstance(p, int) and p > 0 and _pid_alive(p) is True})
+    if not unique:
+        return {}
+    pid_arg = ",".join(str(p) for p in unique)
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "pid=,rss=,pcpu=,etime=", "-p", pid_arg],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # ps exits 1 when none of the requested PIDs exist, with empty stdout.
+    if proc.returncode not in (0, 1):
+        return None
+    if proc.returncode == 1 and proc.stderr.strip():
+        return None
+    stats: Dict[int, Dict[str, Optional[float]]] = {}
+    for line in proc.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        try:
+            pid = int(parts[0])
+            rss_kb = int(parts[1])
+            cpu_pct = float(parts[2])
+        except ValueError:
+            continue
+        stats[pid] = {
+            "rss_bytes": rss_kb * 1024,
+            "cpu_percent": cpu_pct,
+            "uptime_s": _parse_ps_etime(parts[3]),
+        }
+    return stats
+
+
+def collect_local_processes(
+    hermes_home: Optional[Path] = None,
+    *,
+    max_age_s: float = LOCAL_LEDGER_MAX_AGE_S,
+    now: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Snapshot from the on-disk ledgers + batch ``ps`` liveness/stats, or None.
+
+    Returns None (so the caller may spawn ``hermes ps --json``) when no ledger
+    exists, none is readable, the newest is older than ``max_age_s``, or the
+    ledgers parse to zero records. Real on-disk ledgers (``spawn-ledger.json``,
+    ``gateway_state.json``) do not persist an ``alive`` field, so live PIDs are
+    verified via a single portable ``ps`` batch (falling back to ``_pid_alive``)
+    and marked ``alive=True`` with live RSS/CPU%%/uptime, while missing PIDs are
+    marked ``alive=False, stale=True``.
+    """
+    hh = _resolve_hermes_home(hermes_home)
+    newest = 0.0
+    present = False
+    readable = False
+    for fname in ("processes.json", "spawn-ledger.json", "gateway_state.json"):
+        for cand in _candidate_state_files(hh, fname):
+            try:
+                st = cand.stat()
+            except OSError:
+                continue
+            present = True
+            newest = max(newest, st.st_mtime)
+            if _read_json_file(cand) is not None:
+                readable = True
+                break
+    if not present or not readable:
+        return None
+    stamp = time.time() if now is None else float(now)
+    if newest and (stamp - newest) > max_age_s:
+        return None
+    snapshot = _collect_fallback(hh, reason="")
+    if not snapshot.get("processes") or not snapshot.get("fallback_sources"):
+        return None
+    pids = [p["pid"] for p in snapshot["processes"] if isinstance(p.get("pid"), int) and p["pid"] > 0]
+    ps_stats = _probe_pids_ps(pids)
+    for proc in snapshot["processes"]:
+        pid = proc.get("pid")
+        if ps_stats is not None and isinstance(pid, int) and pid > 0:
+            info = ps_stats.get(pid)
+            if info is not None:
+                proc["alive"] = True
+                if proc.get("health") in ("", "unknown"):
+                    proc["health"] = "healthy"
+                if info.get("rss_bytes") is not None:
+                    proc["rss_bytes"] = int(info["rss_bytes"])
+                if info.get("cpu_percent") is not None:
+                    proc["cpu_percent"] = float(info["cpu_percent"])
+                if info.get("uptime_s") is not None:
+                    proc["uptime_s"] = float(info["uptime_s"])
+            else:
+                proc["alive"] = False
+                proc["stale"] = True
+                proc["stale_reason"] = proc.get("stale_reason") or "pid no longer exists"
+        else:
+            liveness = _pid_alive(pid)
+            if liveness is True:
+                proc["alive"] = True
+                if proc.get("health") in ("", "unknown"):
+                    proc["health"] = "healthy"
+            elif liveness is False:
+                proc["alive"] = False
+                proc["stale"] = True
+                proc["stale_reason"] = proc.get("stale_reason") or "pid no longer exists"
+    snapshot["summary"] = compute_summary(snapshot["processes"])
+    snapshot["fallback"] = False
+    snapshot["local"] = True
+    return snapshot
+
+
 def collect_processes(
     hermes_home: Optional[Path] = None,
     *,
     runner: Optional[Runner] = None,
     hermes_bin: Optional[str] = None,
+    prefer_local: bool = False,
 ) -> Dict[str, Any]:
-    """Collect process snapshot via ``hermes ps --json`` with read-only fallback."""
+    """Collect a process snapshot.
+
+    Two modes, deliberately distinct:
+
+    * **authoritative** (default, and what ``--once``/``--json`` and a manual
+      ``r`` use): ``hermes ps --json`` — a whole second interpreter and a system
+      process walk (measured 0.79 s / 1.1 CPU-s per call), which is the authority
+      for live pid validation.
+    * **routine** (``prefer_local=True``, the TUI's background poll): read the
+      same on-disk ledgers the CLI reads, verify each pid with ``os.kill(pid, 0)``,
+      and spawn nothing. Only falls through to ``hermes ps --json`` when the
+      ledgers are absent, unreadable, or stale — the case where local data cannot
+      answer the question at all.
+    """
+    if prefer_local:
+        local = collect_local_processes(hermes_home)
+        if local is not None:
+            return local
     hh = _resolve_hermes_home(hermes_home)
     binary = _resolve_hermes_bin(hermes_bin)
     env = dict(os.environ)
@@ -1316,7 +1514,25 @@ class ProcessesController:
         )
         self._clamp_selection()
 
-    def request_refresh(self, *, manual: bool = False) -> bool:
+    def request_refresh(self, *, manual: bool = False, force: bool = False,
+                        authoritative: Optional[bool] = None) -> bool:
+        """Kick off a snapshot refresh; True when a task was actually submitted.
+
+        ``manual`` is the reader pressing ``r``: that is the authoritative path
+        (``hermes ps --json``) and it keeps the "Refreshing..." affordance.
+        A routine background poll reads the on-disk ledgers in-process instead,
+        which is the same data without a second interpreter per poll.
+
+        ``force`` re-submits even when one is already in flight. It exists for
+        the watchdog: a refresh slot whose task was lost (a thread that never
+        reported) must not be able to block every later refresh through
+        dedupe for the lifetime of the pane.
+
+        ``authoritative`` overrides the mode. The one caller that needs it is
+        the auto-refresh right after a mutation: the point of that refresh is to
+        show the EFFECT of the action, so it must not be answered from a ledger
+        the action has not updated yet.
+        """
         if self.task_runner is None:
             self.refresh()
             if manual:
@@ -1326,21 +1542,50 @@ class ProcessesController:
         if manual:
             self.status_message = "Refreshing..."
             self.status_error = False
-            self._manual_refresh_pending = True
+        prefer_local = not (manual if authoritative is None else authoritative)
         gen = self.task_runner.submit(
             "refresh",
             lambda: collect_processes(
-                self.hermes_home, runner=self.runner, hermes_bin=self.hermes_bin
+                self.hermes_home, runner=self.runner, hermes_bin=self.hermes_bin,
+                prefer_local=prefer_local,
             ),
             kind="read",
             dedupe=True,
+            replace=force,
         )
+        if gen is not None:
+            # Only a real submit arms the "Refreshing..." state. Arming it on a
+            # deduped request left it set with no result coming, which pinned the
+            # loop's fast interval forever.
+            self._manual_refresh_pending = bool(manual)
         return gen is not None
+
+    def refresh_in_flight(self) -> bool:
+        """True while a background refresh task is outstanding."""
+        if self.task_runner is None:
+            return False
+        return self.task_runner.in_flight("refresh")
 
     def has_pending_tasks(self) -> bool:
         if self.task_runner is None:
             return False
         return self.task_runner.in_flight()
+
+    def has_pending_lifecycle(self) -> bool:
+        """True while a READER ACTION is outstanding, not a routine read.
+
+        This is what may pin the poll interval to ``PENDING_POLL_S``. A routine
+        background refresh is excluded on purpose: counting it here made the
+        loop re-interval to 0.5 s while its own dedupe blocked every new submit,
+        which is a self-locking spin (the frozen-pane defect).
+        """
+        if self.pending_confirm is not None or self.inspect_pending:
+            return True
+        if self._manual_refresh_pending:
+            return True
+        if self.task_runner is None:
+            return False
+        return self.task_runner.mutation_in_flight()
 
     def apply_task_result(self, res: tui.TaskResult) -> bool:
         if res.slot == "refresh":
@@ -1404,7 +1649,9 @@ class ProcessesController:
             else:
                 self.status_message = res.error or "Action failed"
                 self.status_error = True
-            self.request_refresh(manual=False)
+            # The action just changed reality: read it from the authority, not
+            # from a ledger the action may not have rewritten yet.
+            self.request_refresh(manual=False, authoritative=True)
             return True
 
         return False
@@ -1740,15 +1987,81 @@ def compute_poll_interval(
     hidden_s: float = HIDDEN_POLL_S,
 ) -> float:
     """Adaptive polling interval:
-    - Pending lifecycle action (confirmation / mutation): 500ms
+    - Pending lifecycle action (confirmation / manual refresh / mutation): 500ms
     - Visible: 2s
     - Hidden: 10s
+
+    A routine background refresh does NOT pin the fast interval: it is already
+    in flight, dedupe rejects a second submit, so shortening the interval only
+    spins. Only reader actions are "pending" here.
     """
-    if ctrl.pending_confirm is not None or ctrl.has_pending_tasks():
+    if ctrl.has_pending_lifecycle():
         return pending_s
     if not visible:
         return hidden_s
     return visible_s
+
+
+#: How long a refresh may stay outstanding before the loop stops trusting it.
+#: ``hermes ps --json`` has a 10 s subprocess timeout, and the local path is
+#: milliseconds, so anything older than this is a lost task, not slow work.
+REFRESH_WATCHDOG_S = 15.0
+
+
+class RefreshCadence:
+    """Decides when the TUI asks for a new snapshot — and un-wedges a lost one.
+
+    Local reasoning: one object, two timestamps, no globals.
+
+    * ``last_accepted_at`` — when a submit was last ACCEPTED. Only advancing
+      this on a real submit is what kept the old loop from believing it had
+      refreshed when dedupe had silently rejected the request.
+    * ``in_flight_since`` — when the current refresh started. If it outlives
+      ``watchdog_s`` the task is treated as lost: the caller force-submits
+      (``replace=True`` bypasses dedupe) and re-arms, so a wedged slot can cost
+      one stale interval instead of freezing the pane forever.
+    """
+
+    def __init__(self, watchdog_s: float = REFRESH_WATCHDOG_S) -> None:
+        self.watchdog_s = float(watchdog_s)
+        self.last_accepted_at: Optional[float] = None
+        self.in_flight_since: Optional[float] = None
+
+    def stalled(self, now: float) -> bool:
+        return (self.in_flight_since is not None
+                and (now - self.in_flight_since) >= self.watchdog_s)
+
+    def due(self, now: float, poll_s: float) -> bool:
+        if self.last_accepted_at is None:
+            return True
+        return (now - self.last_accepted_at) >= poll_s
+
+    def note_submitted(self, now: float, *, restart: bool = False) -> None:
+        self.last_accepted_at = now
+        if restart or self.in_flight_since is None:
+            self.in_flight_since = now
+
+    def note_result(self, now: float) -> None:
+        self.in_flight_since = None
+        self.last_accepted_at = now
+
+
+def refresh_decision(ctrl: "ProcessesController", cadence: "RefreshCadence",
+                     now: float, poll_s: float, *,
+                     blocked: bool = False) -> Tuple[bool, bool]:
+    """``(should_request, force)`` for one turn of the TUI loop.
+
+    ``blocked`` is the existing rule that a confirmation prompt, an inspect
+    overlay, or the help screen owns the screen and must not be repainted by a
+    poll. ``force`` is the watchdog escape: a refresh that has been in flight
+    longer than ``cadence.watchdog_s`` is treated as lost and re-submitted with
+    dedupe bypassed, so the pane can never freeze on stale data.
+    """
+    if blocked:
+        return False, False
+    if not cadence.due(now, poll_s):
+        return False, False
+    return True, (ctrl.refresh_in_flight() and cadence.stalled(now))
 
 
 def _query_tmux_pane_meta(tmuxio_mod: Any, pane_id: str) -> Tuple[bool, bool]:
@@ -1824,9 +2137,11 @@ def run_processes_view(
     last_refresh = time.monotonic()
     last_pane_check = 0.0
     visible = True
+    cadence = RefreshCadence()
 
     def _drain_all() -> bool:
         nonlocal visible
+        refreshed = False
         for res in task_runner.drain():
             if res.slot == "pane-meta":
                 if res.ok and isinstance(res.value, tuple) and len(res.value) == 2:
@@ -1834,12 +2149,17 @@ def run_processes_view(
                     if not pane_alive:
                         return False
             else:
+                if res.slot == "refresh":
+                    refreshed = True
                 ctrl.apply_task_result(res)
+        if refreshed:
+            cadence.note_result(time.monotonic())
         return True
 
     try:
         with term:
-            ctrl.request_refresh(manual=False)
+            if ctrl.request_refresh(manual=False):
+                cadence.note_submitted(time.monotonic())
             while not ctrl.quit_requested:
                 if not _drain_all():
                     return 0
@@ -1861,7 +2181,7 @@ def run_processes_view(
                     ):
                         last_pane_check = now
 
-                if ctrl.pending_confirm is not None or ctrl.has_pending_tasks():
+                if ctrl.has_pending_lifecycle():
                     poller.mark_pending()
                 else:
                     poller.clear_pending()
@@ -1896,9 +2216,21 @@ def run_processes_view(
                     # Stdin closed; continue polling or exit if non-interactive
                     pass
 
-                if time.monotonic() - last_refresh >= cur_poll_s:
-                    if ctrl.pending_confirm is None and not ctrl.inspect_text and not ctrl.help_open:
-                        ctrl.request_refresh(manual=False)
+                if cadence.due(time.monotonic(), cur_poll_s):
+                    blocked = (ctrl.pending_confirm is not None or bool(ctrl.inspect_text)
+                               or ctrl.help_open)
+                    should, force = refresh_decision(ctrl, cadence, time.monotonic(),
+                                                     cur_poll_s, blocked=blocked)
+                    if should:
+                        now_m = time.monotonic()
+                        if ctrl.request_refresh(manual=False, force=force):
+                            cadence.note_submitted(now_m, restart=force)
+                        else:
+                            # Deduped: a refresh is genuinely in flight and its
+                            # result arrives on the completion wakeup. Do not
+                            # advance the in-flight clock, and do not spin: the
+                            # watchdog turns a lost task into a forced resubmit.
+                            cadence.last_accepted_at = now_m
                     last_refresh = time.monotonic()
             task_runner.shutdown(timeout_s=0.05)
     except KeyboardInterrupt:

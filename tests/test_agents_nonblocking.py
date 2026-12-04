@@ -226,10 +226,11 @@ class TestRunFollowNonblockingLoop(unittest.TestCase):
         size_calls = 0
         action_done = threading.Event()
 
-        def fake_exists(_pane_id: str) -> bool:
+        def fake_meta(_pane_id: str):
+            # One tmux call answers BOTH liveness and visibility.
             nonlocal exists_calls
             exists_calls += 1
-            return True
+            return True, True
 
         def fake_size(_pane_id: str):
             nonlocal size_calls
@@ -296,7 +297,7 @@ class TestRunFollowNonblockingLoop(unittest.TestCase):
                  mock.patch("hermes_tmux.watch.collect_paths", return_value=([], [])), \
                  mock.patch("hermes_tmux.watch.compose_for_pane", side_effect=fake_compose), \
                  mock.patch("hermes_tmux.watch._draw", side_effect=fake_draw), \
-                 mock.patch("hermes_tmux.tmuxio.pane_exists", side_effect=fake_exists), \
+                 mock.patch("hermes_tmux.watch._probe_pane_meta", side_effect=fake_meta), \
                  mock.patch("hermes_tmux.tmuxio.pane_size", side_effect=fake_size), \
                  mock.patch("hermes_tmux.transcript.interactive_tty", return_value=lambda: None), \
                  mock.patch("hermes_tmux.transcript.quiet_tty", return_value=lambda: None), \
