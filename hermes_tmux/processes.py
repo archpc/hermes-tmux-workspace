@@ -304,6 +304,9 @@ def _normalize_process(raw: Dict[str, Any], default_host: str = "", default_home
         "pid": pid,
         "ppid": ppid,
         "pgid": pgid,
+        "create_time": _as_float(raw.get("create_time")),
+        "boot_start": _as_float(raw.get("boot_start")),
+        "boot_id": _as_str(raw.get("boot_id")),
         "host": _as_str(raw.get("host"), default_host),
         "profile": _as_str(raw.get("profile")),
         "hermes_home": _as_str(raw.get("hermes_home"), default_home),
@@ -458,6 +461,116 @@ def _extract_records_from_payload(payload: Any, default_subsystem: str = "") -> 
     return records
 
 
+def _is_synthetic_id(proc_id: str) -> bool:
+    if not proc_id or proc_id in ("-", "unknown", "gateway", "spawn"):
+        return True
+    return proc_id.startswith("pid-")
+
+
+def _merge_process_records(primary: Dict[str, Any], secondary: Dict[str, Any]) -> Dict[str, Any]:
+    """Merge ``secondary`` into a copy of ``primary``, preferring canonical id and alive state."""
+    p_syn = _is_synthetic_id(_as_str(primary.get("id")))
+    s_syn = _is_synthetic_id(_as_str(secondary.get("id")))
+    p_alive = bool(primary.get("alive"))
+    s_alive = bool(secondary.get("alive"))
+
+    if (p_syn and not s_syn) or (p_syn == s_syn and not p_alive and s_alive):
+        base = dict(secondary)
+        other = primary
+    else:
+        base = dict(primary)
+        other = secondary
+
+    for fld, val in other.items():
+        cur = base.get(fld)
+        if (cur is None or cur == "" or cur is False or cur == []) and not (
+            val is None or val == "" or val is False or val == []
+        ):
+            base[fld] = val
+    return base
+
+
+def _can_merge_same_pid(a: Dict[str, Any], b: Dict[str, Any], *, aggressive_fallback: bool) -> bool:
+    pid_a = _as_int(a.get("pid"))
+    pid_b = _as_int(b.get("pid"))
+    if pid_a is None or pid_b is None or pid_a != pid_b:
+        return False
+
+    ct_a = _as_float(a.get("create_time"))
+    ct_b = _as_float(b.get("create_time"))
+    if ct_a is not None and ct_b is not None and abs(ct_a - ct_b) > 1.0:
+        return False
+
+    bid_a = _as_str(a.get("boot_id")).strip()
+    bid_b = _as_str(b.get("boot_id")).strip()
+    if bid_a and bid_b and bid_a != bid_b:
+        return False
+
+    bs_a = _as_float(a.get("boot_start"))
+    bs_b = _as_float(b.get("boot_start"))
+    if bs_a is not None and bs_b is not None and abs(bs_a - bs_b) > 1.0:
+        return False
+
+    if ct_a is None or ct_b is None:
+        cmd_a = _as_str(a.get("command")).strip()
+        cmd_b = _as_str(b.get("command")).strip()
+        if cmd_a and cmd_b and cmd_a != cmd_b:
+            return False
+
+    id_a = _as_str(a.get("id"))
+    id_b = _as_str(b.get("id"))
+    if _is_synthetic_id(id_a) or _is_synthetic_id(id_b):
+        return True
+
+    sub_a = _as_str(a.get("subsystem")).strip().lower()
+    sub_b = _as_str(b.get("subsystem")).strip().lower()
+    if sub_a == sub_b:
+        return True
+    if aggressive_fallback and (sub_a in ("", "unknown", "spawn") or sub_b in ("", "unknown", "spawn")):
+        return True
+    return False
+
+
+def _deduplicate_processes(
+    records: Sequence[Dict[str, Any]],
+    *,
+    aggressive_fallback: bool = False,
+) -> List[Dict[str, Any]]:
+    """Deduplicate normalized process records by id and (when appropriate) pid/incarnation."""
+    out: List[Dict[str, Any]] = []
+    by_id: Dict[str, int] = {}
+
+    for rec in records:
+        proc_id = _as_str(rec.get("id")).strip()
+        if proc_id and not _is_synthetic_id(proc_id) and proc_id in by_id:
+            idx = by_id[proc_id]
+            out[idx] = _merge_process_records(out[idx], rec)
+            continue
+
+        merged_idx: Optional[int] = None
+        for idx, existing in enumerate(out):
+            if proc_id and proc_id == _as_str(existing.get("id")).strip():
+                merged_idx = idx
+                break
+            if _can_merge_same_pid(existing, rec, aggressive_fallback=aggressive_fallback):
+                merged_idx = idx
+                break
+
+        if merged_idx is not None:
+            merged = _merge_process_records(out[merged_idx], rec)
+            out[merged_idx] = merged
+            new_id = _as_str(merged.get("id")).strip()
+            if new_id and not _is_synthetic_id(new_id):
+                by_id[new_id] = merged_idx
+        else:
+            idx = len(out)
+            out.append(dict(rec))
+            if proc_id and not _is_synthetic_id(proc_id):
+                by_id[proc_id] = idx
+
+    return out
+
+
 def _collect_fallback(hh: Path, reason: str = "") -> Dict[str, Any]:
     host = socket.gethostname()
     hh_str = str(hh)
@@ -479,19 +592,8 @@ def _collect_fallback(hh: Path, reason: str = "") -> Dict[str, Any]:
                     sources_used.append(fname)
                 break
 
-    deduped: Dict[str, Dict[str, Any]] = {}
-    for raw in raw_records:
-        norm = _normalize_process(raw, default_host=host, default_home=hh_str)
-        key = norm["id"]
-        if key not in deduped:
-            deduped[key] = norm
-        else:
-            existing = deduped[key]
-            for fld, val in norm.items():
-                if existing.get(fld) in (None, "", False, []) and val not in (None, "", False, []):
-                    existing[fld] = val
-
-    processes = list(deduped.values())
+    normalized = [_normalize_process(raw, default_host=host, default_home=hh_str) for raw in raw_records]
+    processes = _deduplicate_processes(normalized, aggressive_fallback=True)
     _enrich_session_titles(processes, hh)
     return {
         "generated_at": time.time(),
@@ -722,18 +824,14 @@ def collect_processes(
             if isinstance(data, dict) and isinstance(data.get("processes"), list):
                 host = _as_str(data.get("host"), socket.gethostname())
                 hh_str = _as_str(data.get("hermes_home"), str(hh))
-                processes = [
+                normalized = [
                     _normalize_process(p, default_host=host, default_home=hh_str)
                     for p in data["processes"]
                     if isinstance(p, dict)
                 ]
+                processes = _deduplicate_processes(normalized, aggressive_fallback=False)
                 _enrich_session_titles(processes, hh)
-                summary = data.get("summary")
-                if not isinstance(summary, dict):
-                    summary = compute_summary(processes)
-                else:
-                    computed = compute_summary(processes)
-                    summary = {k: int(summary.get(k, computed[k])) for k in computed}
+                summary = compute_summary(processes)
                 return {
                     "schema_version": "1.0.0",
                     "generated_at": _as_float(data.get("generated_at")) or time.time(),
@@ -1149,7 +1247,7 @@ def render_processes(
     viewport: Optional[tui.ViewportState] = None,
 ) -> str:
     """Render process snapshot deterministically within ``width`` columns using ``hermes_tmux.tui``."""
-    w = max(20, int(width))
+    w = max(1, int(width))
     use_ascii = tui.ascii_enabled(ascii_mode=ascii_mode)
     pal = tui.PALETTE
     g = tui.glyphs(use_ascii)
@@ -1162,9 +1260,7 @@ def render_processes(
         filter_text=filter_text,
         ascii_mode=use_ascii,
     )
-    summary = snapshot.get("summary")
-    if not isinstance(summary, dict):
-        summary = compute_summary(snapshot.get("processes") or [])
+    summary = compute_summary(snapshot.get("processes") or [])
 
     if procs_ordered:
         sel = max(0, min(int(selected_idx), len(procs_ordered) - 1))
@@ -1416,6 +1512,49 @@ def render_processes(
 # Safe lifecycle actions (all routed through hermes CLI)
 # --------------------------------------------------------------------------- #
 
+def _incarnation_matches(
+    expected: Dict[str, Any],
+    actual: Dict[str, Any],
+) -> Tuple[bool, str]:
+    """Verify that ``actual`` is the same OS process incarnation as ``expected``."""
+    exp_pid = _as_int(expected.get("pid"))
+    act_pid = _as_int(actual.get("pid"))
+    if exp_pid is not None and act_pid != exp_pid:
+        return False, f"PID changed ({exp_pid} -> {act_pid})"
+
+    exp_ct = _as_float(expected.get("create_time"))
+    act_ct = _as_float(actual.get("create_time"))
+    if (exp_ct is None) != (act_ct is None):
+        return False, "create_time presence changed"
+    if exp_ct is not None and act_ct is not None and abs(act_ct - exp_ct) > 1.0:
+        return False, "create_time changed"
+
+    exp_bid = _as_str(expected.get("boot_id")).strip()
+    act_bid = _as_str(actual.get("boot_id")).strip()
+    if (bool(exp_bid) != bool(act_bid)) or (exp_bid and act_bid and exp_bid != act_bid):
+        return False, "boot_id changed"
+
+    exp_bs = _as_float(expected.get("boot_start"))
+    act_bs = _as_float(actual.get("boot_start"))
+    if (exp_bs is None) != (act_bs is None):
+        return False, "boot_start presence changed"
+    if exp_bs is not None and act_bs is not None and abs(act_bs - exp_bs) > 1.0:
+        return False, "boot_start changed"
+
+    # When create_time is absent, guard against PID reuse via subsystem/command stability.
+    if exp_ct is None:
+        exp_sub = _as_str(expected.get("subsystem")).strip().lower()
+        act_sub = _as_str(actual.get("subsystem")).strip().lower()
+        if exp_sub and act_sub and exp_sub != act_sub:
+            return False, f"subsystem changed without create_time ({exp_sub} -> {act_sub})"
+        exp_cmd = _as_str(expected.get("command")).strip()
+        act_cmd = _as_str(actual.get("command")).strip()
+        if exp_cmd and act_cmd and exp_cmd != act_cmd:
+            return False, "command changed without create_time"
+
+    return True, ""
+
+
 def run_hermes_action(
     action: str,
     target_id: Optional[str] = None,
@@ -1424,6 +1563,8 @@ def run_hermes_action(
     hermes_home: Optional[Path] = None,
     runner: Optional[Runner] = None,
     hermes_bin: Optional[str] = None,
+    snapshot: Optional[Dict[str, Any]] = None,
+    expected_identity: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, str]:
     """Execute ``hermes inspect|stop|restart|reap`` safely. Never signals PIDs directly."""
     hh = _resolve_hermes_home(hermes_home)
@@ -1431,11 +1572,32 @@ def run_hermes_action(
     env = dict(os.environ)
     env["HERMES_HOME"] = str(hh)
 
-    if action in ("inspect", "stop", "restart"):
-        if not target_id:
-            return False, f"no process id for {action}"
-        argv = [binary, action, str(target_id)]
+    if action in ("stop", "restart"):
+        clean_id = _as_str(target_id).strip()
+        if not clean_id or _is_synthetic_id(clean_id):
+            return False, f"unsafe or missing process id for {action}: {clean_id or 'empty'}"
+        if snapshot is not None:
+            all_procs = [p for p in (snapshot.get("processes") or []) if isinstance(p, dict)]
+            matches = [p for p in all_procs if _as_str(p.get("id")).strip() == clean_id]
+            proc = matches[0] if len(matches) == 1 else None
+            if proc is None:
+                return False, f"Ambiguous or missing process id {clean_id} ({len(matches)} matches); action disabled"
+            ok_id, err_id = _validate_target_identity(proc, snapshot)
+            if not ok_id:
+                return False, err_id
+            if expected_identity is not None:
+                ok_inc, err_inc = _incarnation_matches(expected_identity, proc)
+                if not ok_inc:
+                    return False, f"Target {clean_id} incarnation mismatch ({err_inc}); cancelled {action}"
+        argv = [binary, action, clean_id]
+    elif action == "inspect":
+        clean_id = _as_str(target_id).strip()
+        if not clean_id:
+            return False, "no process id for inspect"
+        argv = [binary, action, clean_id]
     elif action == "reap":
+        if snapshot is not None and snapshot.get("fallback"):
+            return False, "Reap disabled in fallback mode (hermes ps unavailable)"
         argv = [binary, "reap", "--apply"] if apply else [binary, "reap"]
     else:
         return False, f"unsupported action: {action}"
@@ -1472,6 +1634,32 @@ class ProcessInputParser:
         return [ev.key for ev in self._parser.flush(force=force)]
 
 
+def _process_identity_key(proc: Dict[str, Any]) -> Tuple[str, Optional[int], Optional[float]]:
+    return (
+        _as_str(proc.get("id")).strip(),
+        _as_int(proc.get("pid")),
+        _as_float(proc.get("create_time")),
+    )
+
+
+def _validate_target_identity(
+    proc: Optional[Dict[str, Any]],
+    snapshot: Dict[str, Any],
+) -> Tuple[bool, str]:
+    if proc is None:
+        return False, "No process selected"
+    if snapshot.get("fallback"):
+        return False, "Actions disabled in fallback mode (hermes ps unavailable)"
+    proc_id = _as_str(proc.get("id")).strip()
+    if _is_synthetic_id(proc_id):
+        return False, f"Unsafe target identity ({proc_id or 'missing'}); action disabled"
+    all_procs = [p for p in (snapshot.get("processes") or []) if isinstance(p, dict)]
+    matches = [p for p in all_procs if _as_str(p.get("id")).strip() == proc_id]
+    if len(matches) != 1:
+        return False, f"Ambiguous process id {proc_id} ({len(matches)} matches); action disabled"
+    return True, ""
+
+
 class ProcessesController:
     """State machine for the interactive processes TUI."""
 
@@ -1495,8 +1683,13 @@ class ProcessesController:
         self.task_runner = task_runner
         self.viewport = tui.ViewportState()
         self.selected_idx = 0
+        self.selected_key: Optional[Tuple[str, Optional[int], Optional[float]]] = None
         self.snapshot: Dict[str, Any] = {"processes": [], "summary": compute_summary([])}
+        self._snapshot_gen: int = 0
+        self._inventory_sig: Tuple[Tuple[Any, ...], ...] = ()
         self.pending_confirm: Optional[Tuple[str, Optional[str], str]] = None
+        self._pending_confirm_meta: Optional[Dict[str, Any]] = None
+        self._reap_preview_gen: Optional[int] = None
         self.inspect_text = ""
         self.inspect_offset = 0
         self.inspect_pending = False
@@ -1508,11 +1701,37 @@ class ProcessesController:
         self.quit_requested = False
         self._manual_refresh_pending = False
 
+    @staticmethod
+    def _compute_inventory_sig(snap: Dict[str, Any]) -> Tuple[Tuple[Any, ...], ...]:
+        procs = [p for p in (snap.get("processes") or []) if isinstance(p, dict)]
+        sig = [
+            (
+                _as_str(p.get("id")).strip(),
+                _as_int(p.get("pid")),
+                _as_float(p.get("create_time")),
+                bool(p.get("alive")),
+                bool(p.get("orphan")),
+                bool(p.get("stale")),
+            )
+            for p in procs
+        ]
+        sig.sort(key=lambda item: (item[0], item[1] or 0, item[2] or 0.0))
+        return tuple(sig)
+
+    def _apply_snapshot(self, snap: Dict[str, Any]) -> None:
+        self.snapshot = snap
+        new_sig = self._compute_inventory_sig(snap)
+        if new_sig != self._inventory_sig:
+            self._inventory_sig = new_sig
+            self._snapshot_gen += 1
+        self._reconcile_selection()
+        self._reconcile_pending_confirm()
+
     def refresh(self) -> None:
-        self.snapshot = collect_processes(
+        snap = collect_processes(
             self.hermes_home, runner=self.runner, hermes_bin=self.hermes_bin
         )
-        self._clamp_selection()
+        self._apply_snapshot(snap)
 
     def request_refresh(self, *, manual: bool = False, force: bool = False,
                         authoritative: Optional[bool] = None) -> bool:
@@ -1592,8 +1811,7 @@ class ProcessesController:
             was_manual = self._manual_refresh_pending
             self._manual_refresh_pending = False
             if res.ok:
-                self.snapshot = res.value
-                self._clamp_selection()
+                self._apply_snapshot(res.value)
                 if was_manual:
                     self.status_message = "Refreshed"
                     self.status_error = False
@@ -1626,6 +1844,12 @@ class ProcessesController:
             return True
 
         if res.slot == "reap-preview":
+            preview_gen = self._reap_preview_gen
+            self._reap_preview_gen = None
+            if preview_gen is not None and preview_gen != self._snapshot_gen:
+                self.status_message = "Inventory changed during reap preview; press x again"
+                self.status_error = True
+                return True
             if res.ok:
                 ok, dry_msg = res.value
                 self.status_message = f"Dry-run: {dry_msg}"
@@ -1636,6 +1860,10 @@ class ProcessesController:
                         None,
                         "Apply reap (`hermes reap --apply`)?",
                     )
+                    self._pending_confirm_meta = {
+                        "action": "reap",
+                        "snapshot_gen": self._snapshot_gen,
+                    }
             else:
                 self.status_message = res.error or "reap preview failed"
                 self.status_error = True
@@ -1681,17 +1909,99 @@ class ProcessesController:
         idx = max(0, min(self.selected_idx, len(vis) - 1))
         return vis[idx]
 
-    def _clamp_selection(self) -> None:
+    def _find_by_id(self, proc_id: str) -> Optional[Dict[str, Any]]:
+        matches = [
+            p for p in (self.snapshot.get("processes") or [])
+            if isinstance(p, dict) and _as_str(p.get("id")).strip() == proc_id
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+    def _reconcile_selection(self) -> None:
         vis = self.visible_processes()
         self.viewport.total = len(vis)
         if not vis:
             self.selected_idx = 0
+            self.selected_key = None
             self.viewport.selected = 0
             self.viewport.offset = 0
+            return
+
+        matched_idx: Optional[int] = None
+        if self.selected_key is not None:
+            want_id, want_pid, want_ct = self.selected_key
+            # 1. Exact incarnation match: (id, pid, create_time) or (id, pid)
+            for idx, proc in enumerate(vis):
+                pid, p_pid, p_ct = _process_identity_key(proc)
+                if pid != want_id:
+                    continue
+                if want_pid is not None and p_pid != want_pid:
+                    continue
+                if want_ct is not None and p_ct is not None and abs(p_ct - want_ct) > 1.0:
+                    continue
+                matched_idx = idx
+                break
+            # 2. Unique id fallback (e.g. restarted process with new PID)
+            if matched_idx is None and want_id and not _is_synthetic_id(want_id):
+                id_matches = [idx for idx, proc in enumerate(vis) if _as_str(proc.get("id")).strip() == want_id]
+                if len(id_matches) == 1:
+                    matched_idx = id_matches[0]
+
+        if matched_idx is not None:
+            self.selected_idx = matched_idx
         else:
+            prev_id = self.selected_key[0] if self.selected_key is not None else ""
             self.selected_idx = max(0, min(self.selected_idx, len(vis) - 1))
-            self.viewport.selected = self.selected_idx
-            self.viewport.scroll_into_view()
+            if prev_id and not self.status_message:
+                in_snapshot = any(
+                    isinstance(p, dict) and _as_str(p.get("id")).strip() == prev_id
+                    for p in (self.snapshot.get("processes") or [])
+                )
+                if not in_snapshot:
+                    self.status_message = f"{prev_id} exited/removed; selection moved"
+                    self.status_error = False
+
+        self.selected_key = _process_identity_key(vis[self.selected_idx])
+        self.viewport.selected = self.selected_idx
+        self.viewport.scroll_into_view()
+
+    def _clamp_selection(self) -> None:
+        self._reconcile_selection()
+
+    def _verify_pending_confirm(self, action: str, target_id: Optional[str]) -> Tuple[bool, str]:
+        meta = self._pending_confirm_meta
+        if action in ("stop", "restart"):
+            if not target_id:
+                return False, f"No target id for {action}"
+            clean_id = _as_str(target_id).strip()
+            proc = self._find_by_id(clean_id)
+            ok, reason = _validate_target_identity(proc, self.snapshot)
+            if not ok or proc is None:
+                return False, reason
+            if meta is not None and meta.get("action") == action and meta.get("id") == clean_id:
+                ok_inc, err_inc = _incarnation_matches(meta, proc)
+                if not ok_inc:
+                    return False, f"Target {clean_id} {err_inc}; cancelled {action}"
+            return True, ""
+        if action == "reap":
+            if self.snapshot.get("fallback"):
+                return False, "Reap disabled in fallback mode (hermes ps unavailable)"
+            if meta is not None and meta.get("action") == "reap" and meta.get("snapshot_gen") != self._snapshot_gen:
+                return False, "Inventory changed since reap preview; press x again"
+            return True, ""
+        return False, f"Unsupported action: {action}"
+
+    def _reconcile_pending_confirm(self) -> None:
+        if self.pending_confirm is None:
+            return
+        action, target_id, _prompt = self.pending_confirm
+        ok, reason = self._verify_pending_confirm(action, target_id)
+        if not ok:
+            self.pending_confirm = None
+            self._pending_confirm_meta = None
+            self.status_message = reason
+            self.status_error = True
 
     def handle_key(self, key: str) -> None:
         if self.help_open:
@@ -1726,6 +2036,14 @@ class ProcessesController:
             action, target_id, _prompt = self.pending_confirm
             self.pending_confirm = None
             if key in ("y", "Y"):
+                meta_snap = dict(self._pending_confirm_meta) if self._pending_confirm_meta is not None else None
+                ok_verify, verify_err = self._verify_pending_confirm(action, target_id)
+                self._pending_confirm_meta = None
+                if not ok_verify:
+                    self.status_message = verify_err
+                    self.status_error = True
+                    return
+                snap_ref = self.snapshot
                 if self.task_runner is not None:
                     if self.task_runner.mutation_in_flight():
                         self.status_message = "Action already in progress"
@@ -1741,13 +2059,15 @@ class ProcessesController:
                         self.status_error = False
                         gen = self.task_runner.submit(
                             "mutation",
-                            lambda act=action, tid=target_id: run_hermes_action(
+                            lambda act=action, tid=target_id, sr=snap_ref, ms=meta_snap: run_hermes_action(
                                 act,
                                 tid,
                                 apply=(act == "reap"),
                                 hermes_home=self.hermes_home,
                                 runner=self.runner,
                                 hermes_bin=self.hermes_bin,
+                                snapshot=sr,
+                                expected_identity=ms if act in ("stop", "restart") else None,
                             ),
                             kind="mutation",
                             dedupe=True,
@@ -1763,11 +2083,14 @@ class ProcessesController:
                         hermes_home=self.hermes_home,
                         runner=self.runner,
                         hermes_bin=self.hermes_bin,
+                        snapshot=snap_ref,
+                        expected_identity=meta_snap if action in ("stop", "restart") else None,
                     )
                     self.status_message = msg
                     self.status_error = not ok
                     self.refresh()
             else:
+                self._pending_confirm_meta = None
                 self.status_message = f"Cancelled {action}"
                 self.status_error = False
             return
@@ -1798,33 +2121,39 @@ class ProcessesController:
             if vis:
                 self.viewport.move(1)
                 self.selected_idx = self.viewport.selected
+                self.selected_key = _process_identity_key(vis[self.selected_idx])
             self.status_message = ""
         elif key in ("k", "up"):
             if vis:
                 self.viewport.move(-1)
                 self.selected_idx = self.viewport.selected
+                self.selected_key = _process_identity_key(vis[self.selected_idx])
             self.status_message = ""
         elif key in ("g", "home"):
             if vis:
                 self.selected_idx = 0
                 self.viewport.selected = 0
                 self.viewport.scroll_into_view()
+                self.selected_key = _process_identity_key(vis[self.selected_idx])
             self.status_message = ""
         elif key in ("G", "end"):
             if vis:
                 self.selected_idx = len(vis) - 1
                 self.viewport.selected = self.selected_idx
                 self.viewport.scroll_into_view()
+                self.selected_key = _process_identity_key(vis[self.selected_idx])
             self.status_message = ""
         elif key in ("ctrl-d", "pgdn"):
             if vis:
                 self.viewport.page(1)
                 self.selected_idx = self.viewport.selected
+                self.selected_key = _process_identity_key(vis[self.selected_idx])
             self.status_message = ""
         elif key in ("ctrl-u", "pgup"):
             if vis:
                 self.viewport.page(-1)
                 self.selected_idx = self.viewport.selected
+                self.selected_key = _process_identity_key(vis[self.selected_idx])
             self.status_message = ""
         elif key == "/":
             self.filter_active = True
@@ -1892,32 +2221,62 @@ class ProcessesController:
                     self.status_error = True
         elif key == "s":
             proc = self.selected_process()
-            if proc is None:
-                self.status_message = "No process selected"
+            ok_id, err_id = _validate_target_identity(proc, self.snapshot)
+            if not ok_id or proc is None:
+                self.status_message = err_id
                 self.status_error = True
             else:
-                pid = proc.get("pid")
+                clean_id = _as_str(proc.get("id")).strip()
+                pid = _as_int(proc.get("pid"))
                 self.pending_confirm = (
                     "stop",
-                    proc["id"],
-                    f"Stop {proc['id']} (pid={pid}) via `hermes stop`?",
+                    clean_id,
+                    f"Stop {clean_id} (pid={pid}) via `hermes stop`?",
                 )
+                self._pending_confirm_meta = {
+                    "action": "stop",
+                    "id": clean_id,
+                    "pid": pid,
+                    "create_time": _as_float(proc.get("create_time")),
+                    "boot_id": _as_str(proc.get("boot_id")).strip(),
+                    "boot_start": _as_float(proc.get("boot_start")),
+                    "subsystem": _as_str(proc.get("subsystem")).strip().lower(),
+                    "command": _as_str(proc.get("command")).strip(),
+                    "snapshot_gen": self._snapshot_gen,
+                }
         elif key == "R":
             proc = self.selected_process()
-            if proc is None:
-                self.status_message = "No process selected"
+            ok_id, err_id = _validate_target_identity(proc, self.snapshot)
+            if not ok_id or proc is None:
+                self.status_message = err_id
                 self.status_error = True
             else:
-                pid = proc.get("pid")
+                clean_id = _as_str(proc.get("id")).strip()
+                pid = _as_int(proc.get("pid"))
                 self.pending_confirm = (
                     "restart",
-                    proc["id"],
-                    f"Restart {proc['id']} (pid={pid}) via `hermes restart`?",
+                    clean_id,
+                    f"Restart {clean_id} (pid={pid}) via `hermes restart`?",
                 )
+                self._pending_confirm_meta = {
+                    "action": "restart",
+                    "id": clean_id,
+                    "pid": pid,
+                    "create_time": _as_float(proc.get("create_time")),
+                    "boot_id": _as_str(proc.get("boot_id")).strip(),
+                    "boot_start": _as_float(proc.get("boot_start")),
+                    "subsystem": _as_str(proc.get("subsystem")).strip().lower(),
+                    "command": _as_str(proc.get("command")).strip(),
+                    "snapshot_gen": self._snapshot_gen,
+                }
         elif key == "x":
-            if self.task_runner is not None:
+            if self.snapshot.get("fallback"):
+                self.status_message = "Reap disabled in fallback mode (hermes ps unavailable)"
+                self.status_error = True
+            elif self.task_runner is not None:
                 self.status_message = "Checking reap candidates..."
                 self.status_error = False
+                self._reap_preview_gen = self._snapshot_gen
                 self.task_runner.submit(
                     "reap-preview",
                     lambda: run_hermes_action(
@@ -1946,6 +2305,10 @@ class ProcessesController:
                         None,
                         "Apply reap (`hermes reap --apply`)?",
                     )
+                    self._pending_confirm_meta = {
+                        "action": "reap",
+                        "snapshot_gen": self._snapshot_gen,
+                    }
         elif key == "q":
             self.quit_requested = True
 
@@ -2192,6 +2555,9 @@ def run_processes_view(
                     wait_s = min(wait_s, 0.018)
                 raw_in, resized, eof, woken = term.wait_event(wait_s)
 
+                if resized:
+                    differ.invalidate()
+
                 if raw_in:
                     poller.mark_activity()
                     for key in parser.feed(raw_in):
@@ -2200,9 +2566,7 @@ def run_processes_view(
                             last_refresh = time.monotonic()
                         if ctrl.quit_requested:
                             break
-                elif resized:
-                    differ.invalidate()
-                elif not woken:
+                elif not woken and not resized:
                     for key in parser.flush():
                         ctrl.handle_key(key)
                         if ctrl.quit_requested:

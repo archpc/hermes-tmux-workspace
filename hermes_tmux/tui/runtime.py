@@ -114,6 +114,7 @@ class FrameDiffer:
     def __init__(self) -> None:
         self._last_frame: Optional[str] = None
         self._last_size: Optional[Tuple[int, int]] = None
+        self._invalidated: bool = False
 
     def needs_render(self, frame: str, width: int, height: int) -> bool:
         return self._last_frame != frame or self._last_size != (width, height)
@@ -121,6 +122,7 @@ class FrameDiffer:
     def invalidate(self) -> None:
         self._last_frame = None
         self._last_size = None
+        self._invalidated = True
 
     def render(
         self,
@@ -138,11 +140,22 @@ class FrameDiffer:
         if not self.needs_render(frame, width, height):
             return False
         out = sys.stdout if stream is None else stream
-        payload = ("\033[H\033[2J" + frame) if clear_screen else ("\033[H" + frame + "\033[J")
+        size_changed = self._last_size is not None and self._last_size != (width, height)
+        do_clear = bool(clear_screen or self._invalidated or size_changed)
+        if height > 0:
+            lines = frame.split("\n")[:height]
+            body = "\n".join(ln + "\033[K" for ln in lines)
+        else:
+            body = frame
+        if do_clear:
+            payload = "\033[H\033[2J" + body
+        else:
+            payload = "\033[H" + body + "\033[J"
         out.write(payload)
         out.flush()
         self._last_frame = frame
         self._last_size = (width, height)
+        self._invalidated = False
         return True
 
 
@@ -513,6 +526,7 @@ class TerminalSession:
                     break
                 if not chunk:
                     eof = True
+                    self._stdin_fd = None
                     break
                 chunks.append(chunk)
                 if len(chunk) < 1024:
